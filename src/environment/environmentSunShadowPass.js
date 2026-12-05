@@ -24,14 +24,24 @@ import {
   sunShadowMapNode,
 } from '../shaders-tsl/chunks/environment-sun-shadow.js';
 
-export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
+export function createEnvironmentSunShadowPass({
+  farCascade = true,
+  renderer,
+  scene,
+  targetType = THREE.FloatType,
+  trackCoverage = false,
+} = {}) {
   if (!renderer || !scene) {
     throw new Error('createEnvironmentSunShadowPass requires { renderer, scene }.');
   }
 
   const isNodeBackend = Boolean(renderer.isWebGPURenderer);
+  const useFarCascade = Boolean(farCascade);
+  const resolvedTargetType = targetType ?? THREE.FloatType;
   let shadowTarget = null;
   let farShadowTarget = null;
+  let casterCoverageDirty = false;
+  let receiverCoverageDirty = false;
   const shadowMatrix = new THREE.Matrix4();
   const farShadowMatrix = new THREE.Matrix4();
   const lastFarRenderedMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -181,6 +191,10 @@ export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
   async function inspectDepthContent({ radius = 6 } = {}) {
     if (!environmentSunShadow.ready.value || typeof renderer.readRenderTargetPixelsAsync !== 'function') {
       return Object.freeze({ ready: false, sampleCount: 0, writtenSampleCount: 0 });
+    }
+    if (casterCoverageDirty) {
+      updateCasterCoverage();
+      casterCoverageDirty = false;
     }
     const sampleRadius = Math.max(1, Math.min(Math.trunc(Number(radius)) || 6, 16));
     const samples = [];
@@ -389,28 +403,32 @@ export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
         stencilBuffer: false,
       });
       shadowTarget.texture.name = 'EnvironmentSunShadow.Depth';
-      shadowTarget.texture.type = THREE.FloatType;
+      shadowTarget.texture.type = resolvedTargetType;
       shadowTarget.texture.minFilter = THREE.NearestFilter;
       shadowTarget.texture.magFilter = THREE.NearestFilter;
     }
-    // Keep both cascade targets at the same dimensions. WebGPU backends may
-    // reuse the render-pass depth attachment across consecutive offscreen
-    // submissions; switching target dimensions inside this shared pass can
-    // leave that attachment sized for the previous target and invalidate the
-    // following scene pass. Resolution is controlled once by the lighting
-    // quality contract, while the far cascade gains coverage through its
-    // larger orthographic extent.
+    // Keep both cascade targets at the same dimensions when far cascade is
+    // enabled. Compact scenes can pass farCascade: false to cut shadow VRAM
+    // in half and avoid the far-cascade render pass.
     const farMapSize = mapSize;
-    if (!farShadowTarget || farShadowTarget.width !== farMapSize) {
-      farShadowTarget?.dispose();
-      farShadowTarget = new THREE.WebGLRenderTarget(farMapSize, farMapSize, {
-        depthBuffer: true,
-        stencilBuffer: false,
-      });
-      farShadowTarget.texture.name = 'EnvironmentSunShadow.FarDepth';
-      farShadowTarget.texture.type = THREE.FloatType;
-      farShadowTarget.texture.minFilter = THREE.NearestFilter;
-      farShadowTarget.texture.magFilter = THREE.NearestFilter;
+    if (useFarCascade) {
+      if (!farShadowTarget || farShadowTarget.width !== farMapSize) {
+        farShadowTarget?.dispose();
+        farShadowTarget = new THREE.WebGLRenderTarget(farMapSize, farMapSize, {
+          depthBuffer: true,
+          stencilBuffer: false,
+        });
+        farShadowTarget.texture.name = 'EnvironmentSunShadow.FarDepth';
+        farShadowTarget.texture.type = resolvedTargetType;
+        farShadowTarget.texture.minFilter = THREE.NearestFilter;
+        farShadowTarget.texture.magFilter = THREE.NearestFilter;
+        environmentSunShadow.farReady.value = false;
+      }
+    } else if (farShadowTarget) {
+      farShadowTarget.dispose();
+      farShadowTarget = null;
+      environmentSunShadow.farReady.value = false;
+    } else {
       environmentSunShadow.farReady.value = false;
     }
 
@@ -484,8 +502,15 @@ export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
     applyShadowClipAdjust(farShadowMatrix, renderer);
 
     scene.updateMatrixWorld(true);
-    updateCasterCoverage();
-    updateReceiverCoverage();
+    if (trackCoverage) {
+      updateCasterCoverage();
+      updateReceiverCoverage();
+      casterCoverageDirty = false;
+      receiverCoverageDirty = false;
+    } else {
+      casterCoverageDirty = true;
+      receiverCoverageDirty = true;
+    }
 
     // Swap every visible caster to a depth-color material (cutout-aware);
     // hide non-casters and derived hulls/shells for the duration.
@@ -552,15 +577,17 @@ export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
       renderer.render(scene, cameraForPass);
     };
     renderDepth(shadowTarget, shadowCamera);
-    const updateFar = !environmentSunShadow.farReady.value ||
-      !farShadowMatrix.equals(lastFarRenderedMatrix);
-    if (updateFar) {
-      renderDepth(farShadowTarget, farShadowCamera);
-      lastFarRenderedMatrix.copy(farShadowMatrix);
-      environmentSunShadow.farMatrix.value.copy(farShadowMatrix);
-      environmentSunShadow.farMapSize.value = farMapSize;
-      farSunShadowMapNode().value = farShadowTarget.texture;
-      environmentSunShadow.farReady.value = true;
+    if (useFarCascade && farShadowTarget) {
+      const updateFar = !environmentSunShadow.farReady.value ||
+        !farShadowMatrix.equals(lastFarRenderedMatrix);
+      if (updateFar) {
+        renderDepth(farShadowTarget, farShadowCamera);
+        lastFarRenderedMatrix.copy(farShadowMatrix);
+        environmentSunShadow.farMatrix.value.copy(farShadowMatrix);
+        environmentSunShadow.farMapSize.value = farMapSize;
+        farSunShadowMapNode().value = farShadowTarget.texture;
+        environmentSunShadow.farReady.value = true;
+      }
     }
     renderer.setRenderTarget(previousTarget);
     renderer.setClearColor(previousClearColor, previousClearAlpha);
@@ -612,9 +639,17 @@ export function createEnvironmentSunShadowPass({ renderer, scene } = {}) {
 
   return {
     get casterCoverage() {
+      if (casterCoverageDirty) {
+        updateCasterCoverage();
+        casterCoverageDirty = false;
+      }
       return casterCoverage;
     },
     get receiverCoverage() {
+      if (receiverCoverageDirty) {
+        updateReceiverCoverage();
+        receiverCoverageDirty = false;
+      }
       return receiverCoverage;
     },
     get ready() {

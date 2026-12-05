@@ -520,7 +520,10 @@ export function createPostCompositeNodeMaterial() {
     });
 
     If(u.useScreenOutline.greaterThan(0.5), () => {
-      const edge = lumaEdge(texel, vUv).mul(u.outlineLumaStrength).add(depthEdge(texel, vUv).mul(u.outlineDepthStrength));
+      const edge = lumaEdge(texel, vUv).mul(u.outlineLumaStrength).toVar();
+      If(u.outlineDepthStrength.greaterThan(0.0), () => {
+        edge.addAssign(depthEdge(texel, vUv).mul(u.outlineDepthStrength));
+      });
       const edgeMask = smoothstep(0.02, 0.18, edge).mul(u.outlineStrength);
       color.assign(mix(color, u.outlineColor, clamp(edgeMask, 0.0, 1.0)));
     });

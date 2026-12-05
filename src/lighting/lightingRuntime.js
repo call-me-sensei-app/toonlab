@@ -534,13 +534,14 @@ export function createLightingManager({
     focusPosition(updateOptions, camera, selectionPoint);
     selectLights(selectionPoint);
     selectShadows();
-    lastDiagnostics = buildDiagnostics();
     const signature = selectionSignature(entries);
     if (signature !== lastSignature) {
       lastSignature = signature;
       emit('selection');
     }
-    return getDiagnostics();
+    if (updateOptions.diagnostics === false) return null;
+    lastDiagnostics = buildDiagnostics();
+    return cloneJson(lastDiagnostics);
   }
 
   function setRecipe(nextRecipe) {

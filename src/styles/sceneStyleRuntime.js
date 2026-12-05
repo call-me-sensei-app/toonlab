@@ -195,8 +195,13 @@ export function createSceneStyleRuntime({
     }
     : null;
 
+  let shadowHasRendered = false;
+  let shadowUpdateElapsed = 0;
+
   function syncShadowDefaults(settings) {
     shadowsEnabled = lightingRequestsShadows(settings);
+    shadowHasRendered = false;
+    shadowUpdateElapsed = 0;
     if (!shadowsEnabled || !renderer?.shadowMap) return;
     // TSL materials consume the package shadow pass. Keep every
     // WebGPURenderer backend on that single path: enabling Three's native
@@ -296,7 +301,6 @@ export function createSceneStyleRuntime({
   const scheduler = createSceneUpdateScheduler({
     maxFrameMs: qualityProfile.quality.scheduler.maxFrameMs,
   });
-  let shadowUpdateElapsed = Number.POSITIVE_INFINITY;
   scheduler.register({
     id: 'toonlab:ground-field',
     // Visible ground color depends on the current lighting and shared shadow
@@ -315,10 +319,15 @@ export function createSceneStyleRuntime({
     update: ({ camera, delta }) => {
       const updatesPerSecond = qualityProfile.quality.shadows.maxUpdatesPerSecond;
       if (!shadowsEnabled || updatesPerSecond <= 0) return;
-      shadowUpdateElapsed += Math.max(Number(delta) || 0, 0);
       const interval = 1 / updatesPerSecond;
-      if (shadowUpdateElapsed < interval) return;
-      shadowUpdateElapsed %= interval;
+      if (shadowHasRendered) {
+        shadowUpdateElapsed += Math.max(Number(delta) || 0, 0);
+        if (shadowUpdateElapsed < interval) return;
+        shadowUpdateElapsed = shadowUpdateElapsed >= interval * 2
+          ? 0
+          : shadowUpdateElapsed - interval;
+      }
+      shadowHasRendered = true;
       shadowPass?.update({ camera, dynamic: true });
       groundFieldPass?.invalidateColor();
       if (renderer?.shadowMap) renderer.shadowMap.needsUpdate = true;

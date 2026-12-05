@@ -89,10 +89,18 @@ export function createSceneUpdateScheduler({
   }
 
   const tasks = new Map();
+  let sortedTasksCache = null;
   let disposed = false;
   let frameIndex = 0;
   let nextOrder = 0;
   let lastFrame = null;
+
+  function orderedTasks() {
+    if (!sortedTasksCache) {
+      sortedTasksCache = [...tasks.values()].sort(compareTasks);
+    }
+    return sortedTasksCache;
+  }
 
   function assertActive(action) {
     if (disposed) throw new Error(`Cannot ${action} with a disposed scene update scheduler.`);
@@ -108,12 +116,14 @@ export function createSceneUpdateScheduler({
       const task = { ...validated, order: nextOrder };
       nextOrder += 1;
       tasks.set(task.id, task);
+      sortedTasksCache = null;
       let registrationDisposed = false;
       return Object.freeze({
         id: task.id,
         dispose() {
           if (registrationDisposed) return false;
           registrationDisposed = true;
+          sortedTasksCache = null;
           return tasks.delete(task.id);
         },
       });
@@ -122,7 +132,7 @@ export function createSceneUpdateScheduler({
     update(context = {}) {
       assertActive('update');
       const frameStart = clock();
-      const snapshot = [...tasks.values()].sort(compareTasks);
+      const snapshot = [...orderedTasks()];
       const frame = {
         budgetMs: frameBudgetMs,
         completedTaskIds: [],
@@ -182,6 +192,7 @@ export function createSceneUpdateScheduler({
       if (disposed) return false;
       disposed = true;
       tasks.clear();
+      sortedTasksCache = null;
       return true;
     },
 

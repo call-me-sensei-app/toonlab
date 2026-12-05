@@ -105,4 +105,65 @@ const preset = createGeneratedPostPresetDocument(recipe);
 assert.equal(preset.type, 'toonlab/post-processing-preset');
 assert.equal('lutMap' in (preset.settings.parameters ?? {}), false);
 
+// Wave 0 mobile-GPU regressions:
+// 1) Non-AA renderer automatically disables 4x MSAA on the intermediate post RT
+//    and skips allocating the Float32 depth RT when no depth feature is active.
+const nonAaPipeline = createPostProcessingPipeline({
+  camera: new THREE.PerspectiveCamera(),
+  height: 844,
+  pixelRatio: 1.25,
+  renderer: {
+    ...rendererProbe,
+    getContextAttributes: () => ({ antialias: false }),
+  },
+  scene: new THREE.Scene(),
+  settings: {
+    features: { enabled: true, screenOutline: true, vignette: true },
+    parameters: { outlineDepthStrength: 0, outlineLumaStrength: 0.4, outlineStrength: 0.6 },
+  },
+  width: 390,
+});
+assert.equal(nonAaPipeline.target.samples, 0,
+  'non-AA renderer must disable MSAA on the post color target');
+assert.equal(nonAaPipeline.target.width, Math.round(390 * 1.25),
+  'post target width must be rounded to an integer pixel size');
+assert.equal(nonAaPipeline.stats().depthTargetAllocated, false,
+  'screenOutline with outlineDepthStrength=0 must not allocate Float32 depth RT');
+assert.equal(nonAaPipeline.stats().scenePasses, 1,
+  'screenOutline with outlineDepthStrength=0 must not run a 2nd scene depth pass');
+// Enabling depth outline allocates the depth RT lazily, and disabling releases it.
+nonAaPipeline.setSettings({
+  features: { enabled: true, screenOutline: true },
+  parameters: { outlineDepthStrength: 0.5, outlineStrength: 0.8 },
+});
+assert.equal(nonAaPipeline.stats().depthTargetAllocated, true,
+  'enabling outlineDepthStrength > 0 lazily allocates the depth RT');
+assert.equal(nonAaPipeline.stats().scenePasses, 2);
+nonAaPipeline.setSettings({
+  features: { enabled: true, atmosphere: true },
+  parameters: { atmosphereStrength: 0, atmosphereGlowStrength: 1 },
+});
+assert.equal(nonAaPipeline.stats().depthTargetAllocated, true,
+  'atmosphere glow-only mode still reads viewDistance and must allocate the depth RT');
+nonAaPipeline.setSettings({ features: { enabled: true, vignette: true } });
+assert.equal(nonAaPipeline.stats().depthTargetAllocated, false,
+  'disabling depth-consuming features releases the Float32 depth RT');
+nonAaPipeline.dispose();
+
+// 2) Explicit samples & UnsignedByteType override works regardless of renderer AA.
+const explicitPipeline = createPostProcessingPipeline({
+  camera: new THREE.PerspectiveCamera(),
+  height: 400,
+  pixelRatio: 1,
+  renderer: { ...rendererProbe, getContextAttributes: () => ({ antialias: true }) },
+  samples: 0,
+  scene: new THREE.Scene(),
+  settings: { features: { enabled: true, vignette: true } },
+  targetType: THREE.UnsignedByteType,
+  width: 200,
+});
+assert.equal(explicitPipeline.target.samples, 0);
+assert.equal(explicitPipeline.target.texture.type, THREE.UnsignedByteType);
+explicitPipeline.dispose();
+
 console.log(`post generator verifier passed (${signatures.size} unique results / 10,000 seeds)`);

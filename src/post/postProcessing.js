@@ -832,15 +832,36 @@ export function isPostProcessingEnabled(settingsInput = {}) {
   );
 }
 
-function createPostRenderTarget(width, height) {
-  const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-    depthBuffer: true,
-    stencilBuffer: false,
-    type: THREE.HalfFloatType,
-    // The canvas's MSAA does not apply to intermediate targets; without this
-    // the post path silently loses antialiasing versus the raw render.
-    samples: 4,
-  });
+function resolvePostSamples(renderer, samplesOption) {
+  if (samplesOption !== undefined && samplesOption !== null) {
+    const parsed = Math.trunc(Number(samplesOption));
+    if (Number.isFinite(parsed)) return Math.max(0, Math.min(4, parsed));
+  }
+  const rendererAntialias = renderer?.getContextAttributes?.()?.antialias
+    ?? renderer?._parameters?.antialias;
+  return rendererAntialias === false ? 0 : 4;
+}
+
+function targetPixelDimension(size, pixelRatio) {
+  return Math.max(1, Math.round(size * pixelRatio));
+}
+
+function createPostRenderTarget(width, height, {
+  samples = 4,
+  targetType = THREE.HalfFloatType,
+} = {}) {
+  const renderTarget = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width)),
+    Math.max(1, Math.round(height)),
+    {
+      depthBuffer: true,
+      stencilBuffer: false,
+      type: targetType,
+      // Match canvas MSAA when enabled; zero when caller disables antialias
+      // (low-spec mobile phones where 4x MSAA FP16 causes bandwidth/VRAM cliffs).
+      samples,
+    },
+  );
   renderTarget.texture.name = 'PostProcessing.Color';
   renderTarget.texture.colorSpace = THREE.NoColorSpace;
   // Scene depth is read from the dedicated depth-color prepass, never from
@@ -852,13 +873,17 @@ function createPostRenderTarget(width, height) {
 // across both builders, so a second override-material scene pass writes linear
 // window depth into a float color target.
 function createScenePostDepthTarget(width, height) {
-  const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-    depthBuffer: true,
-    magFilter: THREE.NearestFilter,
-    minFilter: THREE.NearestFilter,
-    stencilBuffer: false,
-    type: THREE.FloatType,
-  });
+  const renderTarget = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width)),
+    Math.max(1, Math.round(height)),
+    {
+      depthBuffer: true,
+      magFilter: THREE.NearestFilter,
+      minFilter: THREE.NearestFilter,
+      stencilBuffer: false,
+      type: THREE.FloatType,
+    },
+  );
   renderTarget.texture.name = 'PostProcessing.SceneDepthColor';
   return renderTarget;
 }
@@ -866,9 +891,9 @@ function createScenePostDepthTarget(width, height) {
 function needsScenePostDepth(settings) {
   const { features, parameters } = settings;
   return Boolean(
-    features.atmosphere ||
-    features.depthCue ||
-    features.screenOutline ||
+    (features.atmosphere && (parameters.atmosphereStrength > 0 || parameters.atmosphereGlowStrength > 0)) ||
+    (features.depthCue && parameters.depthCueStrength > 0) ||
+    (features.screenOutline && parameters.outlineStrength > 0 && parameters.outlineDepthStrength > 0) ||
     (features.motionBlur && parameters.motionBlurStrength > 0),
   );
 }
@@ -946,8 +971,10 @@ export function createPostProcessingPipeline({
   camera,
   ownsRenderer = false,
   renderer,
+  samples: samplesOption,
   scene,
   settings: settingsInput = {},
+  targetType = THREE.HalfFloatType,
   height = window.innerHeight,
   pixelRatio = window.devicePixelRatio,
   width = window.innerWidth,
@@ -957,15 +984,40 @@ export function createPostProcessingPipeline({
   let currentWidth = width;
   let currentHeight = height;
   let currentPixelRatio = pixelRatio;
+  const resolvedSamples = resolvePostSamples(renderer, samplesOption);
+  const resolvedTargetType = targetType ?? THREE.HalfFloatType;
 
-  const target = createPostRenderTarget(width * pixelRatio, height * pixelRatio);
+  const target = createPostRenderTarget(
+    targetPixelDimension(width, pixelRatio),
+    targetPixelDimension(height, pixelRatio),
+    { samples: resolvedSamples, targetType: resolvedTargetType },
+  );
 
-  // Allocated unconditionally, but only rendered into when a depth-consuming
-  // feature is active.
+  // Depth prepass target is allocated lazily ONLY when a depth-consuming
+  // feature is active, avoiding ~15-25 MB of dead FloatType VRAM on mobile.
   const sceneDepthColorPass = createSceneDepthColorPass({ scene });
-  const sceneDepthColorTarget = createScenePostDepthTarget(width * pixelRatio, height * pixelRatio);
+  let sceneDepthColorTarget = null;
+
+  function ensureSceneDepthColorTarget() {
+    const pw = targetPixelDimension(currentWidth, currentPixelRatio);
+    const ph = targetPixelDimension(currentHeight, currentPixelRatio);
+    if (!sceneDepthColorTarget) {
+      sceneDepthColorTarget = createScenePostDepthTarget(pw, ph);
+    } else if (sceneDepthColorTarget.width !== pw || sceneDepthColorTarget.height !== ph) {
+      sceneDepthColorTarget.setSize(pw, ph);
+    }
+    return sceneDepthColorTarget;
+  }
+
+  function releaseSceneDepthColorTarget() {
+    if (!sceneDepthColorTarget) return;
+    sceneDepthColorTarget.dispose();
+    sceneDepthColorTarget = null;
+  }
+
   function compositeDepthTexture() {
-    return sceneDepthColorTarget.texture;
+    if (!enabled || !needsScenePostDepth(settings)) return fallbackPostTexture();
+    return ensureSceneDepthColorTarget().texture;
   }
 
   const compositeMaterial = createFinalCompositeMaterial();
@@ -1071,18 +1123,25 @@ export function createPostProcessingPipeline({
   let disposed = false;
 
   function stats() {
-    const fullWidth = Math.max(1, Math.round(currentWidth * currentPixelRatio));
-    const fullHeight = Math.max(1, Math.round(currentHeight * currentPixelRatio));
+    const fullWidth = targetPixelDimension(currentWidth, currentPixelRatio);
+    const fullHeight = targetPixelDimension(currentHeight, currentPixelRatio);
     const bloomTargets = bloomDownChain.length + bloomUpChain.length;
+    const hasDepthTarget = Boolean(sceneDepthColorTarget);
+    const colorBytesPerPixel = resolvedTargetType === THREE.UnsignedByteType ? 4 : 8;
+    const colorSamplesMultiplier = Math.max(1, resolvedSamples);
+    const depthBytes = hasDepthTarget ? fullWidth * fullHeight * 16 : 0;
+    const bloomBytes = bloomTargets > 0 ? fullWidth * fullHeight * 8 * bloomTargets : 0;
     return {
       bloomTargets,
+      depthTargetAllocated: hasDepthTarget,
       disposed,
       enabled,
-      fullResolutionTargets: 2,
+      fullResolutionTargets: 1 + (hasDepthTarget ? 1 : 0),
       height: fullHeight,
-      // Approximation for authoring diagnostics: two RGBA16F full-res targets
-      // plus allocated bloom-chain targets. Driver-specific overhead excluded.
-      renderTargetBytesApprox: fullWidth * fullHeight * 8 * (2 + bloomTargets),
+      // Approximation for authoring diagnostics: color target (with MSAA samples),
+      // optional RGBA32F depth target, plus allocated bloom-chain targets.
+      renderTargetBytesApprox: fullWidth * fullHeight * colorBytesPerPixel * colorSamplesMultiplier + depthBytes + bloomBytes,
+      samples: resolvedSamples,
       scenePasses: enabled ? 1 + (needsScenePostDepth(settings) ? 1 : 0) : 1,
       width: fullWidth,
     };
@@ -1102,9 +1161,11 @@ export function createPostProcessingPipeline({
       if (disposed) return;
       disposed = true;
       target.dispose();
-      sceneDepthColorTarget.dispose();
+      releaseSceneDepthColorTarget();
       sceneDepthColorPass.dispose();
       disposeBloomChain();
+      compositeMesh.geometry?.dispose?.();
+      bloomQuadMesh.geometry?.dispose?.();
       for (const material of [
         compositeMaterial,
         bloomPrefilterMaterial,
@@ -1125,11 +1186,12 @@ export function createPostProcessingPipeline({
 
       const previousRenderTarget = renderer.getRenderTarget();
 
-      // Scene depth-as-color prepass feeding tDepth. Skipped whenever nothing
-      // this frame actually reads depth, exactly like characterRenderPasses'
-      // "only renders when a registered material consumes its output".
+      // Scene depth-as-color prepass feeding tDepth. Allocated & rendered ONLY
+      // when a depth-consuming feature actually reads it.
       if (needsScenePostDepth(settings)) {
-        sceneDepthColorPass.render(renderer, camera, sceneDepthColorTarget);
+        const depthTarget = ensureSceneDepthColorTarget();
+        compositeMaterial.uniforms.tDepth.value = depthTarget.texture;
+        sceneDepthColorPass.render(renderer, camera, depthTarget);
       }
 
       renderer.setRenderTarget(target);
@@ -1179,12 +1241,16 @@ export function createPostProcessingPipeline({
       currentWidth = nextWidth;
       currentHeight = nextHeight;
       currentPixelRatio = nextPixelRatio;
+      const pw = targetPixelDimension(nextWidth, nextPixelRatio);
+      const ph = targetPixelDimension(nextHeight, nextPixelRatio);
       if (ownsRenderer) {
         renderer.setPixelRatio(nextPixelRatio);
         renderer.setSize(nextWidth, nextHeight);
       }
-      target.setSize(nextWidth * nextPixelRatio, nextHeight * nextPixelRatio);
-      sceneDepthColorTarget.setSize(nextWidth * nextPixelRatio, nextHeight * nextPixelRatio);
+      target.setSize(pw, ph);
+      if (sceneDepthColorTarget) {
+        sceneDepthColorTarget.setSize(pw, ph);
+      }
       disposeBloomChain();
       bloomChainWidth = 0;
       bloomChainHeight = 0;
@@ -1210,6 +1276,9 @@ export function createPostProcessingPipeline({
       if (disposed) return;
       settings = createPostProcessingSettings(nextSettingsInput);
       enabled = isPostProcessingEnabled(settings);
+      if (!enabled || !needsScenePostDepth(settings)) {
+        releaseSceneDepthColorTarget();
+      }
       applyCompositeSettings(
         compositeMaterial,
         settings,

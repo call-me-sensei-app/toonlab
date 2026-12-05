@@ -675,4 +675,17 @@ check('the lighting system surface is public and package-owned', () => {
   );
 });
 
+check('Wave 0 mobile lighting and shadow pass fast paths preserve behavior', () => {
+  const scene = new THREE.Scene();
+  const manager = lighting.createLightingManager({ scene });
+  const fastResult = manager.update({ diagnostics: false });
+  assert.equal(fastResult, null, 'diagnostics: false skips per-frame diagnostic snapshot allocation');
+  const fullResult = manager.update();
+  assert.ok(fullResult && typeof fullResult.activeLightCount === 'number', 'default update still returns diagnostics');
+  manager.dispose();
+
+  assert.match(environmentShadowPassSource, /farCascade\s*=\s*true/);
+  assert.match(environmentShadowPassSource, /trackCoverage\s*=\s*false/);
+});
+
 console.log(`\nverify-lighting: ${checks} checks passed`);

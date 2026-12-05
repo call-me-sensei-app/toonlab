@@ -149,6 +149,42 @@ const styleRuntime = createSceneStyleRuntime({
 assert.equal(styleRuntime.quality.id, 'performance');
 await styleRuntime.apply('call-me-sensei');
 assert.equal(runtimePixelRatio, 1.25, 'style runtime applies the selected profile renderer budget');
+
+// Wave 0 regression: shadow update cadence must throttle to maxUpdatesPerSecond (15 Hz on performance),
+// never getting stuck at NaN from `Infinity % interval`.
+let shadowNeedsUpdates = 0;
+const shadowTracker = {
+  autoUpdate: false,
+  enabled: false,
+  type: null,
+  get needsUpdate() { return false; },
+  set needsUpdate(value) { if (value) shadowNeedsUpdates += 1; },
+};
+const cadenceRenderer = {
+  isWebGPURenderer: false,
+  shadowMap: shadowTracker,
+  toneMappingExposure: 1,
+  getPixelRatio: () => 1,
+  setPixelRatio: () => {},
+};
+const cadenceRuntime = createSceneStyleRuntime({
+  quality: 'performance',
+  renderer: cadenceRenderer,
+  scene: new Scene(),
+});
+await cadenceRuntime.apply('call-me-sensei');
+shadowNeedsUpdates = 0;
+// 60 frames at 60 Hz (1.0 second) under 15 Hz maxUpdatesPerSecond must render
+// on frame 0 and ~14-15 more times, NOT all 60 frames.
+for (let i = 0; i < 60; i += 1) {
+  cadenceRuntime.update(1 / 60);
+}
+assert.ok(
+  shadowNeedsUpdates >= 14 && shadowNeedsUpdates <= 17,
+  `expected ~15 shadow updates in 1s at 15 Hz cap, got ${shadowNeedsUpdates}`,
+);
+await cadenceRuntime.dispose();
+
 await styleRuntime.dispose();
 assert.equal(runtimePixelRatio, 2.5, 'style runtime restores the host pixel ratio');
 

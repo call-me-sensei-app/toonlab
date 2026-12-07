@@ -6,6 +6,8 @@ import {
   createBloomPrefilterNodeMaterial,
   createBloomUpsampleNodeMaterial,
   createPostCompositeNodeMaterial,
+  fallbackPostCharacterMaskFloatTexture,
+  fallbackPostDepthTexture,
   fallbackPostTexture,
 } from '../shaders-tsl/post-composite.js';
 import {
@@ -819,9 +821,10 @@ export function createPostProcessingSettings(options = {}) {
 
 export function isPostProcessingEnabled(settingsInput = {}) {
   const settings = createPostProcessingSettings(settingsInput);
-  const { features } = settings;
+  const { features, parameters } = settings;
   return Boolean(
     features.enabled ||
+    (features.atmosphere && (parameters.atmosphereStrength > 0 || parameters.atmosphereGlowStrength > 0)) ||
     features.bloom ||
     features.colorGrade ||
     features.depthCue ||
@@ -832,15 +835,148 @@ export function isPostProcessingEnabled(settingsInput = {}) {
   );
 }
 
-function createPostRenderTarget(width, height) {
-  const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-    depthBuffer: true,
-    stencilBuffer: false,
-    type: THREE.HalfFloatType,
-    // The canvas's MSAA does not apply to intermediate targets; without this
-    // the post path silently loses antialiasing versus the raw render.
-    samples: 4,
-  });
+function isNativeWebGPURenderer(renderer) {
+  return Boolean(
+    renderer?.backend?.isWebGPUBackend === true ||
+    (renderer?.isWebGPURenderer === true && renderer.backend?.isWebGLBackend !== true),
+  );
+}
+
+function supportsFloat32Filterable(renderer) {
+  if (typeof renderer?.hasFeature === 'function') {
+    try {
+      return Boolean(renderer.hasFeature('float32-filterable'));
+    } catch {
+      // Three.js Renderer.hasFeature() throws before await renderer.init().
+    }
+  }
+  if (typeof renderer?.backend?.hasFeature === 'function' && renderer.backend.device?.features) {
+    try {
+      return Boolean(renderer.backend.hasFeature('float32-filterable'));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function createHalfFloatLutTexture(source) {
+  const image = source?.image;
+  const srcData = image?.data;
+  const width = Math.trunc(Number(image?.width) || 0);
+  const height = Math.trunc(Number(image?.height) || 0);
+  if (!srcData || typeof srcData.length !== 'number' || width <= 0 || height <= 0) {
+    return null;
+  }
+  const halfData = new Uint16Array(srcData.length);
+  for (let i = 0; i < srcData.length; i += 1) {
+    const value = Number(srcData[i]);
+    halfData[i] = THREE.DataUtils.toHalfFloat(
+      Number.isFinite(value) ? THREE.MathUtils.clamp(value, -65504, 65504) : 0,
+    );
+  }
+  const converted = new THREE.DataTexture(
+    halfData,
+    width,
+    height,
+    source.format,
+    THREE.HalfFloatType,
+    source.mapping,
+    source.wrapS,
+    source.wrapT,
+    source.magFilter,
+    source.minFilter,
+    source.anisotropy,
+    source.colorSpace,
+  );
+  converted.name = source.name ? `${source.name}.HalfFloat` : 'PostProcessing.LutHalfFloat';
+  converted.flipY = source.flipY;
+  converted.generateMipmaps = source.generateMipmaps;
+  converted.premultiplyAlpha = source.premultiplyAlpha;
+  converted.unpackAlignment = source.unpackAlignment;
+  converted.needsUpdate = true;
+  return converted;
+}
+
+function resolveEffectivePostSamples(renderer, requestedSamples) {
+  const clamped = Math.max(0, Math.min(4, Math.trunc(Number(requestedSamples)) || 0));
+  if (clamped <= 0) return 0;
+  if (isNativeWebGPURenderer(renderer)) {
+    // WebGPU only supports 1 or 4 MSAA samples (`WebGPUUtils.getSampleCount`:
+    // `sampleCount >= 4 ? 4 : 1`), so requesting 2 resolves to single-sample.
+    const gpuSamples = typeof renderer?.backend?.utils?.getSampleCount === 'function'
+      ? renderer.backend.utils.getSampleCount(clamped)
+      : (clamped >= 4 ? 4 : 1);
+    return gpuSamples > 1 ? gpuSamples : 0;
+  }
+  return clamped;
+}
+
+function resolvePostSamples(renderer, samplesOption) {
+  if (samplesOption !== undefined && samplesOption !== null) {
+    const parsed = Math.trunc(Number(samplesOption));
+    if (Number.isFinite(parsed)) {
+      return resolveEffectivePostSamples(renderer, parsed);
+    }
+  }
+  // WebGPURenderer (including forceWebGL: true) exposes `samples` (0 when
+  // antialias: false, 4 when antialias: true) instead of getContextAttributes.
+  if (typeof renderer?.samples === 'number' && Number.isFinite(renderer.samples)) {
+    return resolveEffectivePostSamples(renderer, renderer.samples);
+  }
+  const rendererAntialias = renderer?.getContextAttributes?.()?.antialias
+    ?? renderer?._parameters?.antialias;
+  return resolveEffectivePostSamples(renderer, rendererAntialias === false ? 0 : 4);
+}
+
+const HARDWARE_DEPTH_BYTES_PER_SAMPLE = 4;
+
+function bytesPerPixelForTargetType(textureType) {
+  if (textureType === THREE.UnsignedByteType) return 4;
+  if (textureType === THREE.FloatType) return 16;
+  return 8;
+}
+
+function renderTargetBytesApproxForTarget(rt, renderer, fallbackType = THREE.HalfFloatType) {
+  if (!rt) return 0;
+  const pixels = rt.width * rt.height;
+  const effectiveSamples = resolveEffectivePostSamples(renderer, rt.samples);
+  const colorBytesPerPixel = bytesPerPixelForTargetType(rt.texture?.type ?? fallbackType);
+  // Multisampled color render targets allocate an N-sample MSAA color
+  // attachment plus a single-sample resolve texture (N + 1 color planes).
+  const colorPlanes = effectiveSamples > 0 ? effectiveSamples + 1 : 1;
+  const colorBytes = pixels * colorBytesPerPixel * colorPlanes;
+  // Three.js Textures.updateRenderTarget() allocates an N-sample 4-byte
+  // hardware depth/depth-stencil attachment whenever depthBuffer or
+  // stencilBuffer is enabled.
+  const hasHardwareDepth = Boolean(rt.depthBuffer || rt.stencilBuffer || rt.depthTexture);
+  const depthSamples = effectiveSamples > 0 ? effectiveSamples : 1;
+  const depthBytes = hasHardwareDepth
+    ? pixels * HARDWARE_DEPTH_BYTES_PER_SAMPLE * depthSamples
+    : 0;
+  return colorBytes + depthBytes;
+}
+
+function targetPixelDimension(size, pixelRatio) {
+  return Math.max(1, Math.round(size * pixelRatio));
+}
+
+function createPostRenderTarget(width, height, {
+  samples = 4,
+  targetType = THREE.HalfFloatType,
+} = {}) {
+  const renderTarget = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width)),
+    Math.max(1, Math.round(height)),
+    {
+      depthBuffer: true,
+      stencilBuffer: false,
+      type: targetType,
+      // Match canvas MSAA when enabled; zero when caller disables antialias
+      // (low-spec mobile phones where 4x MSAA FP16 causes bandwidth/VRAM cliffs).
+      samples,
+    },
+  );
   renderTarget.texture.name = 'PostProcessing.Color';
   renderTarget.texture.colorSpace = THREE.NoColorSpace;
   // Scene depth is read from the dedicated depth-color prepass, never from
@@ -852,13 +988,17 @@ function createPostRenderTarget(width, height) {
 // across both builders, so a second override-material scene pass writes linear
 // window depth into a float color target.
 function createScenePostDepthTarget(width, height) {
-  const renderTarget = new THREE.WebGLRenderTarget(width, height, {
-    depthBuffer: true,
-    magFilter: THREE.NearestFilter,
-    minFilter: THREE.NearestFilter,
-    stencilBuffer: false,
-    type: THREE.FloatType,
-  });
+  const renderTarget = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.round(width)),
+    Math.max(1, Math.round(height)),
+    {
+      depthBuffer: true,
+      magFilter: THREE.NearestFilter,
+      minFilter: THREE.NearestFilter,
+      stencilBuffer: false,
+      type: THREE.FloatType,
+    },
+  );
   renderTarget.texture.name = 'PostProcessing.SceneDepthColor';
   return renderTarget;
 }
@@ -866,9 +1006,9 @@ function createScenePostDepthTarget(width, height) {
 function needsScenePostDepth(settings) {
   const { features, parameters } = settings;
   return Boolean(
-    features.atmosphere ||
-    features.depthCue ||
-    features.screenOutline ||
+    (features.atmosphere && (parameters.atmosphereStrength > 0 || parameters.atmosphereGlowStrength > 0)) ||
+    (features.depthCue && parameters.depthCueStrength > 0) ||
+    (features.screenOutline && parameters.outlineStrength > 0 && parameters.outlineDepthStrength > 0) ||
     (features.motionBlur && parameters.motionBlurStrength > 0),
   );
 }
@@ -883,7 +1023,16 @@ function createFinalCompositeMaterial() {
   return createPostCompositeNodeMaterial();
 }
 
-function applyCompositeSettings(material, settings, camera, depthTexture, width, height, pixelRatio) {
+function applyCompositeSettings(
+  material,
+  settings,
+  camera,
+  depthTexture,
+  width,
+  height,
+  pixelRatio,
+  resolvedLutMap,
+) {
   if (!material) return;
   const { features, parameters } = settings;
   const uniforms = material.uniforms;
@@ -902,7 +1051,9 @@ function applyCompositeSettings(material, settings, camera, depthTexture, width,
   uniforms.depthCueNear.value = parameters.depthCueNear;
   uniforms.depthCueStrength.value = parameters.depthCueStrength;
   uniforms.exposure.value = parameters.exposure;
-  const lutMap = parameters.lutMap?.isTexture ? parameters.lutMap : null;
+  const lutMap = resolvedLutMap !== undefined
+    ? (resolvedLutMap?.isTexture ? resolvedLutMap : null)
+    : (parameters.lutMap?.isTexture ? parameters.lutMap : null);
   // Classic tolerates a `null` sampler uniform (it's only ever read behind an
   // `if (lutStrength > 0.0 && lutSize > 1.5)` guard that stays false whenever
   // lutMap is unset). The node backends bind every declared texture
@@ -910,7 +1061,7 @@ function applyCompositeSettings(material, settings, camera, depthTexture, width,
   // runtime-gated If() — fall back to the shared 1x1 placeholder instead.
   // Harmless on classic: lutSize stays 0 below, so tLut is still never
   // observably sampled.
-  uniforms.tLut.value = lutMap || fallbackPostTexture();
+  uniforms.tLut.value = lutMap || fallbackPostTexture('lut');
   uniforms.lutSize.value = lutMap ? (parameters.lutSize || lutMap.image?.height || 0) : 0;
   uniforms.lutStrength.value = lutMap ? parameters.lutStrength : 0.0;
   uniforms.outlineColor.value.copy(parameters.outlineColor);
@@ -921,7 +1072,7 @@ function applyCompositeSettings(material, settings, camera, depthTexture, width,
   uniforms.saturation.value = parameters.saturation;
   uniforms.strength.value = parameters.strength;
   uniforms.tDepth.value = depthTexture;
-  uniforms.tDiffuse.value = material.userData.sourceTexture || fallbackPostTexture();
+  uniforms.tDiffuse.value = material.userData.sourceTexture || fallbackPostTexture('diffuse');
   uniforms.topLight.value = parameters.topLight;
   uniforms.useColorGrade.value = features.colorGrade ? 1.0 : 0.0;
   uniforms.useAtmosphere.value = features.atmosphere ? 1.0 : 0.0;
@@ -946,8 +1097,10 @@ export function createPostProcessingPipeline({
   camera,
   ownsRenderer = false,
   renderer,
+  samples: samplesOption,
   scene,
   settings: settingsInput = {},
+  targetType = THREE.HalfFloatType,
   height = window.innerHeight,
   pixelRatio = window.devicePixelRatio,
   width = window.innerWidth,
@@ -957,15 +1110,136 @@ export function createPostProcessingPipeline({
   let currentWidth = width;
   let currentHeight = height;
   let currentPixelRatio = pixelRatio;
+  const resolvedSamples = resolvePostSamples(renderer, samplesOption);
+  const resolvedTargetType = targetType ?? THREE.HalfFloatType;
 
-  const target = createPostRenderTarget(width * pixelRatio, height * pixelRatio);
+  const target = createPostRenderTarget(
+    targetPixelDimension(width, pixelRatio),
+    targetPixelDimension(height, pixelRatio),
+    { samples: resolvedSamples, targetType: resolvedTargetType },
+  );
 
-  // Allocated unconditionally, but only rendered into when a depth-consuming
-  // feature is active.
+  // Depth prepass target is allocated lazily ONLY when a depth-consuming
+  // feature is active, avoiding ~15-25 MB of dead FloatType VRAM on mobile.
   const sceneDepthColorPass = createSceneDepthColorPass({ scene });
-  const sceneDepthColorTarget = createScenePostDepthTarget(width * pixelRatio, height * pixelRatio);
+  let sceneDepthColorTarget = null;
+
+  function ensureSceneDepthColorTarget() {
+    const pw = targetPixelDimension(currentWidth, currentPixelRatio);
+    const ph = targetPixelDimension(currentHeight, currentPixelRatio);
+    if (!sceneDepthColorTarget) {
+      sceneDepthColorTarget = createScenePostDepthTarget(pw, ph);
+    } else if (sceneDepthColorTarget.width !== pw || sceneDepthColorTarget.height !== ph) {
+      sceneDepthColorTarget.setSize(pw, ph);
+    }
+    return sceneDepthColorTarget;
+  }
+
+  function releaseSceneDepthColorTarget() {
+    if (!sceneDepthColorTarget) return;
+    sceneDepthColorTarget.dispose();
+    sceneDepthColorTarget = null;
+  }
+
   function compositeDepthTexture() {
-    return sceneDepthColorTarget.texture;
+    if (!enabled || !needsScenePostDepth(settings)) return fallbackPostDepthTexture();
+    return ensureSceneDepthColorTarget().texture;
+  }
+
+  let convertedLutCache = null;
+  let characterMaskTexture = null;
+
+  function usesUnfilterableFloatMaskSlot(texture) {
+    return Boolean(
+      texture &&
+      texture.type === THREE.FloatType &&
+      isNativeWebGPURenderer(renderer) &&
+      !supportsFloat32Filterable(renderer),
+    );
+  }
+
+  function applyCharacterMaskUniforms(material, filterableSlot, floatSlot) {
+    const hasMask = Boolean(characterMaskTexture);
+    const useFloatSlot = hasMask && usesUnfilterableFloatMaskSlot(characterMaskTexture);
+    material.uniforms.tCharacterMask.value = hasMask && !useFloatSlot
+      ? characterMaskTexture
+      : fallbackPostTexture(filterableSlot);
+    material.uniforms.tCharacterMaskFloat.value = useFloatSlot
+      ? characterMaskTexture
+      : fallbackPostCharacterMaskFloatTexture(floatSlot);
+    material.uniforms.useCharacterMask.value = hasMask ? 1.0 : 0.0;
+    material.uniforms.useCharacterMaskFloat.value = useFloatSlot ? 1.0 : 0.0;
+  }
+
+  function disposeConvertedLut() {
+    if (!convertedLutCache) return;
+    convertedLutCache.texture.dispose();
+    convertedLutCache = null;
+  }
+
+  function resolveLutTexture(lutMap) {
+    if (!lutMap?.isTexture) {
+      disposeConvertedLut();
+      return null;
+    }
+    // On native WebGPU without `float32-filterable`, Three.js r185 maps
+    // FloatType textures to `unfilterable-float` while the warmup-compiled
+    // composite binds `tLut` with a filterable `float` / `textureSampleLevel`
+    // layout (required for bilinear R/G LUT interpolation). Uploading a
+    // HalfFloatType copy preserves smooth linear filtering and stays 100%
+    // layout-compatible across live `setSettings({ parameters: { lutMap } })`.
+    const needsHalfFloatConversion =
+      lutMap.type === THREE.FloatType &&
+      isNativeWebGPURenderer(renderer) &&
+      !supportsFloat32Filterable(renderer);
+    if (!needsHalfFloatConversion) {
+      disposeConvertedLut();
+      return lutMap;
+    }
+    if (
+      convertedLutCache &&
+      convertedLutCache.source === lutMap &&
+      convertedLutCache.version === lutMap.version
+    ) {
+      return convertedLutCache.texture;
+    }
+    disposeConvertedLut();
+    const converted = createHalfFloatLutTexture(lutMap);
+    if (converted) {
+      convertedLutCache = {
+        source: lutMap,
+        texture: converted,
+        version: lutMap.version,
+      };
+      return converted;
+    }
+    // GPU-generated Float32 2D-strip textures (e.g. WebGLRenderTarget.texture)
+    // have GPU storage and dimensions without CPU `image.data`. Preserve them
+    // directly whenever the composite has not yet compiled a filterable `float`
+    // binding for `tLut` (cold compile or an `unfilterable-float` layout).
+    const hasGpuLutStorage = Boolean(
+      lutMap.isRenderTargetTexture ||
+      (Number(lutMap.image?.width) > 0 && Number(lutMap.image?.height) > 0),
+    );
+    const lutBindingState = compositeMaterial?.userData?.lutBindingState;
+    const canBindUnfilterableFloat =
+      !lutBindingState?.compiled || lutBindingState.sampleType === 'unfilterable-float';
+    if (hasGpuLutStorage && canBindUnfilterableFloat) {
+      return lutMap;
+    }
+    return null;
+  }
+
+  function syncLutUniforms() {
+    const sourceLut = settings.parameters.lutMap;
+    if (!sourceLut?.isTexture) return;
+    const resolvedLut = resolveLutTexture(sourceLut);
+    const uniforms = compositeMaterial.uniforms;
+    uniforms.tLut.value = resolvedLut || fallbackPostTexture('lut');
+    uniforms.lutSize.value = resolvedLut
+      ? (settings.parameters.lutSize || resolvedLut.image?.height || 0)
+      : 0;
+    uniforms.lutStrength.value = resolvedLut ? settings.parameters.lutStrength : 0.0;
   }
 
   const compositeMaterial = createFinalCompositeMaterial();
@@ -975,7 +1249,16 @@ export function createPostProcessingPipeline({
   const compositeMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), compositeMaterial);
   compositeMesh.frustumCulled = false;
   compositeScene.add(compositeMesh);
-  applyCompositeSettings(compositeMaterial, settings, camera, compositeDepthTexture(), width, height, pixelRatio);
+  applyCompositeSettings(
+    compositeMaterial,
+    settings,
+    camera,
+    compositeDepthTexture(),
+    width,
+    height,
+    pixelRatio,
+    resolveLutTexture(settings.parameters.lutMap),
+  );
 
   // ---- Pyramid bloom chain (lazy; only allocated when the mode is used) ----
   const bloomQuadScene = new THREE.Scene();
@@ -994,33 +1277,51 @@ export function createPostProcessingPipeline({
     for (const rt of [...bloomDownChain, ...bloomUpChain]) rt.dispose();
     bloomDownChain = [];
     bloomUpChain = [];
+    bloomChainWidth = 0;
+    bloomChainHeight = 0;
+  }
+
+  function effectiveBloomLevels(baseWidth, baseHeight, requestedLevels) {
+    let count = 0;
+    let levelWidth = baseWidth;
+    let levelHeight = baseHeight;
+    for (let i = 0; i < requestedLevels; i += 1) {
+      count = i + 1;
+      levelWidth = Math.max(1, levelWidth >> 1);
+      levelHeight = Math.max(1, levelHeight >> 1);
+      if (levelWidth < 4 || levelHeight < 4) break;
+    }
+    return count;
   }
 
   function ensureBloomChain(levels) {
     const baseWidth = Math.max(1, Math.floor((currentWidth * currentPixelRatio) / 2));
     const baseHeight = Math.max(1, Math.floor((currentHeight * currentPixelRatio) / 2));
-    if (bloomChainWidth === baseWidth && bloomChainHeight === baseHeight && bloomDownChain.length === levels) return;
+    const actualLevels = effectiveBloomLevels(baseWidth, baseHeight, levels);
+    if (
+      bloomChainWidth === baseWidth &&
+      bloomChainHeight === baseHeight &&
+      bloomDownChain.length === actualLevels
+    ) {
+      return;
+    }
     disposeBloomChain();
     bloomChainWidth = baseWidth;
     bloomChainHeight = baseHeight;
     let levelWidth = baseWidth;
     let levelHeight = baseHeight;
-    for (let i = 0; i < levels; i++) {
+    for (let i = 0; i < actualLevels; i += 1) {
       const options = { depthBuffer: false, stencilBuffer: false, type: THREE.HalfFloatType };
       const down = new THREE.WebGLRenderTarget(levelWidth, levelHeight, options);
       down.texture.name = `PostProcessing.BloomDown${i}`;
       bloomDownChain.push(down);
-      if (i < levels - 1) {
+      if (i < actualLevels - 1) {
         const up = new THREE.WebGLRenderTarget(levelWidth, levelHeight, options);
         up.texture.name = `PostProcessing.BloomUp${i}`;
         bloomUpChain.push(up);
       }
       levelWidth = Math.max(1, levelWidth >> 1);
       levelHeight = Math.max(1, levelHeight >> 1);
-      if (levelWidth < 4 || levelHeight < 4) {
-        levels = i + 1;
-        break;
-      }
     }
   }
 
@@ -1041,8 +1342,11 @@ export function createPostProcessingPipeline({
     bloomPrefilterMaterial.uniforms.bloomCharacterBoost.value = settings.parameters.bloomCharacterBoost;
     bloomPrefilterMaterial.uniforms.bloomCharacterSaturation.value = settings.parameters.bloomCharacterSaturation;
     bloomPrefilterMaterial.uniforms.bloomBackgroundSuppress.value = settings.parameters.bloomBackgroundSuppress;
-    bloomPrefilterMaterial.uniforms.tCharacterMask.value = compositeMaterial.uniforms.tCharacterMask.value;
-    bloomPrefilterMaterial.uniforms.useCharacterMask.value = compositeMaterial.uniforms.useCharacterMask.value;
+    applyCharacterMaskUniforms(
+      bloomPrefilterMaterial,
+      'prefilterCharacterMask',
+      'prefilterCharacterMaskFloat',
+    );
     renderBloomPass(bloomPrefilterMaterial, bloomDownChain[0]);
 
     for (let i = 1; i < activeLevels; i++) {
@@ -1071,18 +1375,35 @@ export function createPostProcessingPipeline({
   let disposed = false;
 
   function stats() {
-    const fullWidth = Math.max(1, Math.round(currentWidth * currentPixelRatio));
-    const fullHeight = Math.max(1, Math.round(currentHeight * currentPixelRatio));
+    const fullWidth = targetPixelDimension(currentWidth, currentPixelRatio);
+    const fullHeight = targetPixelDimension(currentHeight, currentPixelRatio);
     const bloomTargets = bloomDownChain.length + bloomUpChain.length;
+    const hasDepthTarget = Boolean(sceneDepthColorTarget);
+    const effectiveSamples = resolveEffectivePostSamples(renderer, target.samples);
+    const colorTargetBytes = renderTargetBytesApproxForTarget(target, renderer, resolvedTargetType);
+    const depthTargetBytes = hasDepthTarget
+      ? renderTargetBytesApproxForTarget(sceneDepthColorTarget, renderer, THREE.FloatType)
+      : 0;
+    let bloomBytes = 0;
+    for (const rt of bloomDownChain) {
+      bloomBytes += renderTargetBytesApproxForTarget(rt, renderer, THREE.HalfFloatType);
+    }
+    for (const rt of bloomUpChain) {
+      bloomBytes += renderTargetBytesApproxForTarget(rt, renderer, THREE.HalfFloatType);
+    }
     return {
       bloomTargets,
+      depthTargetAllocated: hasDepthTarget,
       disposed,
       enabled,
-      fullResolutionTargets: 2,
+      fullResolutionTargets: 1 + (hasDepthTarget ? 1 : 0),
       height: fullHeight,
-      // Approximation for authoring diagnostics: two RGBA16F full-res targets
-      // plus allocated bloom-chain targets. Driver-specific overhead excluded.
-      renderTargetBytesApprox: fullWidth * fullHeight * 8 * (2 + bloomTargets),
+      // Approximation for authoring diagnostics: color target (MSAA + resolve
+      // planes + hardware depth attachment), optional RGBA32F depth-as-color
+      // target (color + hardware depth attachment), plus allocated mip-chain
+      // bloom targets.
+      renderTargetBytesApprox: colorTargetBytes + depthTargetBytes + bloomBytes,
+      samples: effectiveSamples,
       scenePasses: enabled ? 1 + (needsScenePostDepth(settings) ? 1 : 0) : 1,
       width: fullWidth,
     };
@@ -1101,10 +1422,13 @@ export function createPostProcessingPipeline({
     dispose() {
       if (disposed) return;
       disposed = true;
+      disposeConvertedLut();
       target.dispose();
-      sceneDepthColorTarget.dispose();
+      releaseSceneDepthColorTarget();
       sceneDepthColorPass.dispose();
       disposeBloomChain();
+      compositeMesh.geometry?.dispose?.();
+      bloomQuadMesh.geometry?.dispose?.();
       for (const material of [
         compositeMaterial,
         bloomPrefilterMaterial,
@@ -1124,70 +1448,97 @@ export function createPostProcessingPipeline({
       }
 
       const previousRenderTarget = renderer.getRenderTarget();
+      const hasSubresourceGetters =
+        typeof renderer.getActiveCubeFace === 'function' ||
+        typeof renderer.getActiveMipmapLevel === 'function';
+      const previousCubeFace = typeof renderer.getActiveCubeFace === 'function'
+        ? renderer.getActiveCubeFace()
+        : 0;
+      const previousMipLevel = typeof renderer.getActiveMipmapLevel === 'function'
+        ? renderer.getActiveMipmapLevel()
+        : 0;
 
-      // Scene depth-as-color prepass feeding tDepth. Skipped whenever nothing
-      // this frame actually reads depth, exactly like characterRenderPasses'
-      // "only renders when a registered material consumes its output".
-      if (needsScenePostDepth(settings)) {
-        sceneDepthColorPass.render(renderer, camera, sceneDepthColorTarget);
-      }
+      try {
+        // Scene depth-as-color prepass feeding tDepth. Allocated & rendered ONLY
+        // when a depth-consuming feature actually reads it.
+        if (needsScenePostDepth(settings)) {
+          const depthTarget = ensureSceneDepthColorTarget();
+          compositeMaterial.uniforms.tDepth.value = depthTarget.texture;
+          sceneDepthColorPass.render(renderer, camera, depthTarget);
+        }
 
-      renderer.setRenderTarget(target);
-      renderer.clear();
-      renderer.render(scene, camera);
+        renderer.setRenderTarget(target);
+        renderer.clear();
+        renderer.render(scene, camera);
 
-      const uniforms = compositeMaterial.uniforms;
+        const uniforms = compositeMaterial.uniforms;
 
-      if (settings.features.atmosphere) {
-        currentViewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-        uniforms.atmosphereViewProjection.value.copy(currentViewProjection);
-        uniforms.atmosphereInverseViewProjection.value.copy(currentViewProjection).invert();
-        camera.getWorldPosition(uniforms.atmosphereCameraPosition.value);
-      }
+        if (settings.features.atmosphere) {
+          currentViewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+          uniforms.atmosphereViewProjection.value.copy(currentViewProjection);
+          uniforms.atmosphereInverseViewProjection.value.copy(currentViewProjection).invert();
+          camera.getWorldPosition(uniforms.atmosphereCameraPosition.value);
+        }
 
-      if (settings.features.motionBlur && settings.parameters.motionBlurStrength > 0) {
-        currentViewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
-        if (!hasPreviousViewProjection) {
+        let pendingMotionBlurHistory = false;
+        if (settings.features.motionBlur && settings.parameters.motionBlurStrength > 0) {
+          currentViewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+          uniforms.motionBlurInverseViewProjection.value.copy(currentViewProjection).invert();
+          uniforms.motionBlurPreviousViewProjection.value.copy(
+            hasPreviousViewProjection ? previousViewProjection : currentViewProjection,
+          );
+          uniforms.motionBlurStrength.value = settings.parameters.motionBlurStrength;
+          uniforms.useMotionBlur.value = 1;
+          pendingMotionBlurHistory = true;
+        } else {
+          uniforms.useMotionBlur.value = 0;
+        }
+
+        syncLutUniforms();
+
+        if (settings.features.bloom &&
+          settings.parameters.bloomMode === 'pyramid' &&
+          settings.parameters.bloomStrength > 0) {
+          uniforms.tBloom.value = renderBloomPyramid();
+          uniforms.useBloomTexture.value = 1;
+        } else {
+          uniforms.tBloom.value = fallbackPostTexture('bloom');
+          uniforms.useBloomTexture.value = 0;
+        }
+
+        renderer.setRenderTarget(null);
+        renderer.render(compositeScene, compositeCamera);
+
+        if (pendingMotionBlurHistory) {
           previousViewProjection.copy(currentViewProjection);
           hasPreviousViewProjection = true;
+        } else {
+          hasPreviousViewProjection = false;
         }
-        uniforms.motionBlurInverseViewProjection.value.copy(currentViewProjection).invert();
-        uniforms.motionBlurPreviousViewProjection.value.copy(previousViewProjection);
-        uniforms.motionBlurStrength.value = settings.parameters.motionBlurStrength;
-        uniforms.useMotionBlur.value = 1;
-        previousViewProjection.copy(currentViewProjection);
-      } else {
-        uniforms.useMotionBlur.value = 0;
-        hasPreviousViewProjection = false;
+      } finally {
+        if (hasSubresourceGetters) {
+          renderer.setRenderTarget(previousRenderTarget, previousCubeFace, previousMipLevel);
+        } else {
+          renderer.setRenderTarget(previousRenderTarget);
+        }
       }
-
-      if (settings.features.bloom &&
-        settings.parameters.bloomMode === 'pyramid' &&
-        settings.parameters.bloomStrength > 0) {
-        uniforms.tBloom.value = renderBloomPyramid();
-        uniforms.useBloomTexture.value = 1;
-      } else {
-        uniforms.useBloomTexture.value = 0;
-      }
-
-      renderer.setRenderTarget(null);
-      renderer.render(compositeScene, compositeCamera);
-      renderer.setRenderTarget(previousRenderTarget);
     },
     setSize(nextWidth, nextHeight, nextPixelRatio = pixelRatio) {
       if (disposed) return;
       currentWidth = nextWidth;
       currentHeight = nextHeight;
       currentPixelRatio = nextPixelRatio;
+      const pw = targetPixelDimension(nextWidth, nextPixelRatio);
+      const ph = targetPixelDimension(nextHeight, nextPixelRatio);
       if (ownsRenderer) {
         renderer.setPixelRatio(nextPixelRatio);
         renderer.setSize(nextWidth, nextHeight);
       }
-      target.setSize(nextWidth * nextPixelRatio, nextHeight * nextPixelRatio);
-      sceneDepthColorTarget.setSize(nextWidth * nextPixelRatio, nextHeight * nextPixelRatio);
+      target.setSize(pw, ph);
+      if (sceneDepthColorTarget) {
+        sceneDepthColorTarget.setSize(pw, ph);
+      }
       disposeBloomChain();
-      bloomChainWidth = 0;
-      bloomChainHeight = 0;
       applyCompositeSettings(
         compositeMaterial,
         settings,
@@ -1196,20 +1547,33 @@ export function createPostProcessingPipeline({
         nextWidth,
         nextHeight,
         nextPixelRatio,
+        resolveLutTexture(settings.parameters.lutMap),
       );
     },
     setCharacterMask(texture) {
       if (disposed) return;
-      // See applyCompositeSettings' tLut comment: the node backends need a
-      // real bound texture at all times, never `null`; harmless on classic
-      // since tCharacterMask is only read behind the useCharacterMask guard.
-      compositeMaterial.uniforms.tCharacterMask.value = texture ?? fallbackPostTexture();
-      compositeMaterial.uniforms.useCharacterMask.value = texture ? 1.0 : 0.0;
+      characterMaskTexture = texture ?? null;
+      // Keep the filterable `tCharacterMask` slot on a filterable texture
+      // (UnsignedByte/HalfFloat or linear fallbackPostTexture) and route
+      // Float32 masks on native WebGPU without `float32-filterable` to the
+      // dedicated `tCharacterMaskFloat` (`unfilterable-float`) slot so neither
+      // clearing a byte mask nor enabling a Float32 mask live breaks WebGPU
+      // bind-group layout compatibility, while linear byte masks keep hardware
+      // linear edge filtering.
+      applyCharacterMaskUniforms(compositeMaterial, 'characterMask', 'characterMaskFloat');
+      applyCharacterMaskUniforms(
+        bloomPrefilterMaterial,
+        'prefilterCharacterMask',
+        'prefilterCharacterMaskFloat',
+      );
     },
     setSettings(nextSettingsInput = {}) {
       if (disposed) return;
       settings = createPostProcessingSettings(nextSettingsInput);
       enabled = isPostProcessingEnabled(settings);
+      if (!enabled || !needsScenePostDepth(settings)) {
+        releaseSceneDepthColorTarget();
+      }
       applyCompositeSettings(
         compositeMaterial,
         settings,
@@ -1218,6 +1582,7 @@ export function createPostProcessingPipeline({
         currentWidth,
         currentHeight,
         currentPixelRatio,
+        resolveLutTexture(settings.parameters.lutMap),
       );
     },
     sceneDepthReport: sceneDepthColorPass.report,

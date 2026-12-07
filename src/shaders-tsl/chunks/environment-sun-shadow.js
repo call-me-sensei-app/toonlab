@@ -43,24 +43,53 @@ export const environmentSunShadow = {
   ready: uniform(false, 'bool'),
 };
 
-let fallbackTexture = null;
+let fallbackNearTexture = null;
+let fallbackFarTexture = null;
 
-function fallbackTextureForShadow() {
-  if (!fallbackTexture) {
-    const data = new Uint8Array([255, 255, 255, 255]);
-    fallbackTexture = new THREE.DataTexture(data, 1, 1);
-    fallbackTexture.needsUpdate = true;
+// Distinct 1x1 FloatType + NearestFilter placeholders for the near and far
+// shadow slots:
+// 1. Unique UUIDs prevent Three.js TSL from deduplicating near and far
+//    TextureNodes into one binding when a receiver compiles during warmup
+//    before the first shadow pass publishes maps.
+// 2. FloatType + NearestFilter ensures the warmup-compiled WebGPU bind-group
+//    layout uses `unfilterable-float` when `float32-filterable` is absent,
+//    staying layout-compatible once the shadow pass publishes Float32 maps.
+function createFallbackShadowTexture(name) {
+  const data = new Float32Array([1, 1, 1, 1]);
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat, THREE.FloatType);
+  tex.name = name;
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function fallbackNearSunShadowTexture() {
+  if (!fallbackNearTexture) {
+    fallbackNearTexture = createFallbackShadowTexture('EnvironmentSunShadow.FallbackDepth');
   }
-  return fallbackTexture;
+  return fallbackNearTexture;
+}
+
+export function fallbackFarSunShadowTexture() {
+  if (!fallbackFarTexture) {
+    fallbackFarTexture = createFallbackShadowTexture('EnvironmentSunShadow.FallbackFarDepth');
+  }
+  return fallbackFarTexture;
 }
 
 export function sunShadowMapNode() {
-  if (!environmentSunShadow.map) environmentSunShadow.map = texture(fallbackTextureForShadow());
+  if (!environmentSunShadow.map) {
+    environmentSunShadow.map = texture(fallbackNearSunShadowTexture());
+  }
   return environmentSunShadow.map;
 }
 
 export function farSunShadowMapNode() {
-  if (!environmentSunShadow.farMap) environmentSunShadow.farMap = texture(fallbackTextureForShadow());
+  if (!environmentSunShadow.farMap) {
+    environmentSunShadow.farMap = texture(fallbackFarSunShadowTexture());
+  }
   return environmentSunShadow.farMap;
 }
 

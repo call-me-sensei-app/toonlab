@@ -879,23 +879,25 @@ export function createLightingSystem({
       const dt = clamp(finite(delta, 0.016), 0, 0.1);
       clock += dt;
       let overlaysChanged = false;
-      for (const overlay of [...overlays.values()]) {
-        if (overlay.weight !== overlay.target) {
-          const step = overlay.blendSeconds > 0 ? dt / overlay.blendSeconds : 1;
-          overlay.weight = overlay.target > overlay.weight
-            ? Math.min(overlay.weight + step, overlay.target)
-            : Math.max(overlay.weight - step, overlay.target);
-          overlaysChanged = true;
-          if (overlay.weight === 0 && overlay.target === 0) {
-            for (const placementId of overlay.placementIds) api.removePlacement(placementId);
-            overlays.delete(overlay.id);
+      if (overlays.size > 0) {
+        for (const overlay of [...overlays.values()]) {
+          if (overlay.weight !== overlay.target) {
+            const step = overlay.blendSeconds > 0 ? dt / overlay.blendSeconds : 1;
+            overlay.weight = overlay.target > overlay.weight
+              ? Math.min(overlay.weight + step, overlay.target)
+              : Math.max(overlay.weight - step, overlay.target);
+            overlaysChanged = true;
+            if (overlay.weight === 0 && overlay.target === 0) {
+              for (const placementId of overlay.placementIds) api.removePlacement(placementId);
+              overlays.delete(overlay.id);
+            }
           }
         }
       }
       if (overlaysChanged) applyFrame();
       updateOwnSunShadowFocus(nextCamera);
       applyPlacementIntensities();
-      manager.update(nextCamera ? { camera: nextCamera } : {});
+      manager.update(nextCamera ? { camera: nextCamera, diagnostics: false } : { diagnostics: false });
     },
 
     stats() {

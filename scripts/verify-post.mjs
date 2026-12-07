@@ -13,6 +13,7 @@ import {
   resolvePostGeneratorRecipe,
   serializePostGeneratorRecipe,
 } from '../src/post/index.js';
+import { createBloomPrefilterNodeMaterial } from '../src/shaders-tsl/post-composite.js';
 
 assert.equal(DEFAULT_POST_PROCESSING_PARAMETERS.vignetteRadius, 0.55,
   'enabling the vignette at defaults must begin inside the visible frame');
@@ -198,11 +199,18 @@ assert.equal(cu.tDepth.value.minFilter, THREE.NearestFilter, 'fallback tDepth mu
 assert.equal(cu.tDepth.value.magFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
 //    b2) Linear-filtered fallback textures (Finding 4) so live-enabling pyramid
 //        bloom emits textureSampleLevel identical to starting with bloom active.
-for (const slot of ['tBloom', 'tDiffuse', 'tCharacterMask', 'tLut']) {
+//        tCharacterMask uses FloatType + NearestFilter (unfilterable-float) so
+//        live setCharacterMask() accepts UnsignedByte, HalfFloat, and Float32
+//        masks without a WebGPU bind-group layout mismatch.
+for (const slot of ['tBloom', 'tDiffuse', 'tLut']) {
   assert.equal(cu[slot].value.minFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
   assert.equal(cu[slot].value.magFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
   assert.equal(cu[slot].value.generateMipmaps, false, `fallback ${slot} must disable mipmaps`);
 }
+assert.equal(cu.tCharacterMask.value.type, THREE.FloatType, 'fallback tCharacterMask must be FloatType');
+assert.equal(cu.tCharacterMask.value.minFilter, THREE.NearestFilter, 'fallback tCharacterMask must use NearestFilter');
+assert.equal(cu.tCharacterMask.value.magFilter, THREE.NearestFilter, 'fallback tCharacterMask must use NearestFilter');
+assert.equal(cu.tCharacterMask.value.generateMipmaps, false, 'fallback tCharacterMask must disable mipmaps');
 {
   const prevGPUShaderStage = globalThis.GPUShaderStage;
   globalThis.GPUShaderStage = globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
@@ -267,7 +275,8 @@ for (const slot of ['tBloom', 'tDiffuse', 'tCharacterMask', 'tLut']) {
 }
 webgpuNonAaPipeline.dispose();
 
-//    c) FloatType color target reports 16 bytes/pixel in renderTargetBytesApprox.
+//    c) FloatType color target reports 16 bytes/pixel + 4 bytes/pixel hardware
+//       depth attachment in renderTargetBytesApprox.
 const floatPipeline = createPostProcessingPipeline({
   camera: new THREE.PerspectiveCamera(),
   height: 128,
@@ -279,20 +288,20 @@ const floatPipeline = createPostProcessingPipeline({
   targetType: THREE.FloatType,
   width: 128,
 });
-assert.equal(floatPipeline.stats().renderTargetBytesApprox, 128 * 128 * 16,
-  'FloatType color target must account for 16 bytes/pixel');
+assert.equal(floatPipeline.stats().renderTargetBytesApprox, 128 * 128 * (16 + 4),
+  'FloatType color target must account for 16 B/px color + 4 B/px hardware depth');
 floatPipeline.dispose();
 
-//    d) WebGPU MSAA sample reporting & color storage accounting (Finding 7):
-//       samples=2 resolves to single-sample (0, 1x color bytes); samples=4 accounts
-//       for 4x MSAA + 1x resolve = 5x color bytes.
+//    d) WebGPU MSAA sample reporting & color + hardware depth storage accounting:
+//       samples=2 resolves to single-sample (0, 1x color + 1x depth);
+//       samples=4 accounts for 4x MSAA + 1x resolve color + 4x hardware depth.
 {
   const stubCanvas = { width: 128, height: 128, style: {}, addEventListener() {}, removeEventListener() {} };
   const nativeWebGPURenderer = new WebGPURenderer({ antialias: true, canvas: stubCanvas });
   for (const [requested, expectedSamples, expectedBytes] of [
-    [0, 0, 128 * 128 * 8],
-    [2, 0, 128 * 128 * 8],
-    [4, 4, 128 * 128 * 8 * 5],
+    [0, 0, 128 * 128 * (8 + 4)],
+    [2, 0, 128 * 128 * (8 + 4)],
+    [4, 4, 128 * 128 * (8 * 5 + 4 * 4)],
   ]) {
     const p = createPostProcessingPipeline({
       camera: new THREE.PerspectiveCamera(),
@@ -309,9 +318,30 @@ floatPipeline.dispose();
     assert.equal(p.stats().samples, expectedSamples,
       `WebGPU stats().samples for requested=${requested} must match backend sample count`);
     assert.equal(p.stats().renderTargetBytesApprox, expectedBytes,
-      `WebGPU color byte estimate for samples=${requested} must include MSAA + resolve planes`);
+      `WebGPU byte estimate for samples=${requested} must include MSAA + resolve color + hardware depth`);
     p.dispose();
   }
+
+  // Enabling depth-consuming features adds SceneDepthColor (RGBA32F color + 4B hardware depth).
+  const depthAware = createPostProcessingPipeline({
+    camera: new THREE.PerspectiveCamera(),
+    height: 128,
+    pixelRatio: 1,
+    renderer: nativeWebGPURenderer,
+    samples: 4,
+    scene: new THREE.Scene(),
+    settings: {
+      features: { depthCue: true, enabled: true, vignette: true },
+      parameters: { depthCueStrength: 0.4 },
+    },
+    width: 128,
+  });
+  assert.equal(
+    depthAware.stats().renderTargetBytesApprox,
+    128 * 128 * (8 * 5 + 4 * 4) + 128 * 128 * (16 + 4),
+    'allocating SceneDepthColor must include both RGBA32F color and 4 B/px hardware depth',
+  );
+  depthAware.dispose();
 
   const webgl2FallbackRenderer = new WebGPURenderer({ antialias: true, canvas: stubCanvas, forceWebGL: true });
   const gl2Msaa2 = createPostProcessingPipeline({
@@ -325,13 +355,13 @@ floatPipeline.dispose();
     width: 128,
   });
   assert.equal(gl2Msaa2.stats().samples, 2, 'WebGL2 backend supports 2x MSAA');
-  assert.equal(gl2Msaa2.stats().renderTargetBytesApprox, 128 * 128 * 8 * 3,
-    'WebGL2 2x MSAA accounts for 2x MSAA renderbuffer + 1x resolve texture');
+  assert.equal(gl2Msaa2.stats().renderTargetBytesApprox, 128 * 128 * (8 * 3 + 4 * 2),
+    'WebGL2 2x MSAA accounts for 2x MSAA + 1x resolve color + 2x hardware depth');
   gl2Msaa2.dispose();
 }
 
 //    e) Bloom pyramid memory accounting sums actual mip target dimensions (Finding 8):
-//       128x128 with 5 pyramid levels allocates 9 RGBA16F targets totaling 87,168 bytes.
+//       128x128 with 5 pyramid levels allocates 9 RGBA16F depthBuffer:false targets totaling 87,168 bytes.
 {
   const submittedBloomTargets = new Set();
   let currentTarget = null;
@@ -360,7 +390,7 @@ floatPipeline.dispose();
     width: 128,
   });
   const baseBytes = bloomPipeline.stats().renderTargetBytesApprox;
-  assert.equal(baseBytes, 128 * 128 * 8);
+  assert.equal(baseBytes, 128 * 128 * (8 + 4));
   bloomPipeline.render(0.016);
   let expectedBloomBytes = 0;
   for (const rt of submittedBloomTargets) expectedBloomBytes += rt.width * rt.height * 8;
@@ -546,6 +576,192 @@ floatPipeline.dispose();
     assert.equal(lutPipeline.compositeMaterial.uniforms.lutStrength.value, 0);
     lutPipeline.dispose();
     assert.equal(sourceLutDisposals, 0, 'pipeline must never dispose caller-owned lutMap');
+
+    // Round 4 Finding 2: Editing a bound Float32 LUT in place + needsUpdate = true
+    // must propagate to the converted HalfFloat texture on the very next render()
+    // without another setSettings() or setSize() call.
+    {
+      let boundLutDuringComposite = null;
+      let renderTarget = null;
+      const liveEditRenderer = createMockWebGPU(false);
+      liveEditRenderer.getRenderTarget = () => renderTarget;
+      liveEditRenderer.setRenderTarget = (rt) => { renderTarget = rt; };
+      liveEditRenderer.clear = () => {};
+      liveEditRenderer.render = (renderScene) => {
+        if (renderScene === liveEditPipeline.compositeScene) {
+          boundLutDuringComposite = liveEditPipeline.compositeMaterial.uniforms.tLut.value;
+        }
+      };
+      const editableData = new Float32Array(lutWidth * lutHeight * 4);
+      editableData.fill(0);
+      const editableLut = new THREE.DataTexture(editableData, lutWidth, lutHeight, THREE.RGBAFormat, THREE.FloatType);
+      editableLut.name = 'EditableFloat32Lut';
+      editableLut.minFilter = THREE.LinearFilter;
+      editableLut.magFilter = THREE.LinearFilter;
+      editableLut.generateMipmaps = false;
+      editableLut.needsUpdate = true;
+      const liveEditPipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: liveEditRenderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { colorGrade: true, enabled: true },
+          parameters: { lutMap: editableLut, lutStrength: 1.0 },
+        },
+        width: 128,
+      });
+      liveEditPipeline.render(0.016);
+      const firstHalfLut = boundLutDuringComposite;
+      assert.equal(firstHalfLut.type, THREE.HalfFloatType);
+      assert.equal(THREE.DataUtils.fromHalfFloat(firstHalfLut.image.data[0]), 0);
+
+      let firstCopyDisposals = 0;
+      firstHalfLut.addEventListener('dispose', () => { firstCopyDisposals += 1; });
+
+      // Mutate channel 0 to 0.75 and bump version, then render directly (no setSettings/setSize).
+      editableData[0] = 0.75;
+      editableLut.needsUpdate = true;
+      liveEditPipeline.render(0.016);
+      const updatedHalfLut = boundLutDuringComposite;
+      assert.notEqual(updatedHalfLut, firstHalfLut,
+        'editing a bound Float32 LUT + needsUpdate must refresh HalfFloat copy on render()');
+      assert.equal(firstCopyDisposals, 1, 'refreshing HalfFloat LUT on render() must dispose old copy');
+      assert.ok(Math.abs(THREE.DataUtils.fromHalfFloat(updatedHalfLut.image.data[0]) - 0.75) < 1e-3,
+        'refreshed HalfFloat copy must reflect edited value 0.75 on the next render()');
+
+      // Subsequent unchanged render() reuses the refreshed texture with zero disposals.
+      let updatedCopyDisposals = 0;
+      updatedHalfLut.addEventListener('dispose', () => { updatedCopyDisposals += 1; });
+      liveEditPipeline.render(0.016);
+      assert.equal(boundLutDuringComposite, updatedHalfLut);
+      assert.equal(updatedCopyDisposals, 0);
+      liveEditPipeline.dispose();
+      editableLut.dispose();
+    }
+
+    // Round 4 Finding 3: Cold-compiling with a valid GPU-generated Float32
+    // render-target LUT (no CPU image.data) on native WebGPU without
+    // float32-filterable must preserve an active unfilterable-float binding
+    // with size 4 and strength 1 instead of silently disabling the LUT.
+    {
+      const gpuLutRt = new THREE.WebGLRenderTarget(16, 4, {
+        depthBuffer: false,
+        stencilBuffer: false,
+        type: THREE.FloatType,
+      });
+      gpuLutRt.texture.name = 'GpuGeneratedFloat32Lut';
+      gpuLutRt.texture.minFilter = THREE.LinearFilter;
+      gpuLutRt.texture.magFilter = THREE.LinearFilter;
+      gpuLutRt.texture.generateMipmaps = false;
+
+      const coldGpuLutPipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: noF32Renderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { colorGrade: true, enabled: true },
+          parameters: { lutMap: gpuLutRt.texture, lutStrength: 1.0 },
+        },
+        width: 128,
+      });
+      assert.equal(coldGpuLutPipeline.compositeMaterial.uniforms.tLut.value, gpuLutRt.texture,
+        'cold compile must retain GPU-generated Float32 RT LUT directly');
+      assert.equal(coldGpuLutPipeline.compositeMaterial.uniforms.lutSize.value, 4);
+      assert.equal(coldGpuLutPipeline.compositeMaterial.uniforms.lutStrength.value, 1.0);
+
+      const coldCompile = compileComposite(noF32Renderer, coldGpuLutPipeline.compositeMaterial);
+      const coldLutBinding = coldCompile.sampled.find(
+        (s) => s.binding.texture.name === 'GpuGeneratedFloat32Lut',
+      );
+      assert.ok(coldLutBinding, 'cold compile must bind the GPU-generated Float32 RT LUT');
+      assert.equal(coldLutBinding.sampleType, 'unfilterable-float',
+        'GPU-generated Float32 RT LUT must compile with compatible unfilterable-float layout');
+      assert.equal(layoutCompatible(coldLutBinding.sampleType, gpuLutRt.texture.type, false), true);
+      assert.deepEqual(coldGpuLutPipeline.compositeMaterial.userData.lutBindingState, {
+        compiled: true,
+        sampleType: 'unfilterable-float',
+      });
+      coldGpuLutPipeline.dispose();
+      gpuLutRt.dispose();
+    }
+
+    // Round 4 Finding 4: Live setCharacterMask() with a Float32 render-target
+    // texture after compiling bloom with its default mask must remain layout-compatible
+    // on native WebGPU without float32-filterable (both single-pass composite and
+    // pyramid bloom prefilter).
+    {
+      const maskPipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: noF32Renderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { bloom: true, enabled: true },
+          parameters: { bloomStrength: 0.35 },
+        },
+        width: 128,
+      });
+      const compiledMaskComposite = compileComposite(noF32Renderer, maskPipeline.compositeMaterial);
+      const maskSlot = compiledMaskComposite.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMask.characterMask',
+      );
+      assert.ok(maskSlot, 'composite must bind default character mask slot');
+      assert.equal(maskSlot.sampleType, 'unfilterable-float',
+        'default character mask slot must compile with unfilterable-float layout when float32-filterable is absent');
+
+      const prefilterMat = createBloomPrefilterNodeMaterial();
+      const compiledPrefilter = compileComposite(noF32Renderer, prefilterMat);
+      const prefilterMaskSlot = compiledPrefilter.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMask.prefilterCharacterMask',
+      );
+      assert.ok(prefilterMaskSlot, 'bloom prefilter must bind default character mask slot');
+      assert.equal(prefilterMaskSlot.sampleType, 'unfilterable-float',
+        'bloom prefilter character mask slot must compile with unfilterable-float layout');
+
+      const float32MaskRt = new THREE.WebGLRenderTarget(128, 128, {
+        depthBuffer: false,
+        stencilBuffer: false,
+        type: THREE.FloatType,
+      });
+      float32MaskRt.texture.name = 'CustomFloat32CharacterMask';
+      maskPipeline.setCharacterMask(float32MaskRt.texture);
+      maskSlot.binding.update();
+      assert.equal(maskSlot.binding.texture, float32MaskRt.texture);
+      assert.equal(
+        layoutCompatible(maskSlot.sampleType, maskSlot.binding.texture.type, false),
+        true,
+        'existing bloom composite binding must accept a live Float32 character mask',
+      );
+      prefilterMat.uniforms.tCharacterMask.value = float32MaskRt.texture;
+      prefilterMaskSlot.binding.update();
+      assert.equal(prefilterMaskSlot.binding.texture, float32MaskRt.texture);
+      assert.equal(
+        layoutCompatible(prefilterMaskSlot.sampleType, prefilterMaskSlot.binding.texture.type, false),
+        true,
+        'existing bloom prefilter binding must accept a live Float32 character mask',
+      );
+
+      // Switching live to a standard UnsignedByte character mask stays compatible too.
+      const byteMaskRt = new THREE.WebGLRenderTarget(128, 128, {
+        depthBuffer: false,
+        stencilBuffer: false,
+        type: THREE.UnsignedByteType,
+      });
+      byteMaskRt.texture.name = 'ToonCharacterMask';
+      maskPipeline.setCharacterMask(byteMaskRt.texture);
+      maskSlot.binding.update();
+      assert.equal(maskSlot.binding.texture, byteMaskRt.texture);
+      assert.equal(layoutCompatible(maskSlot.sampleType, maskSlot.binding.texture.type, false), true);
+      prefilterMat.dispose();
+      maskPipeline.dispose();
+      float32MaskRt.dispose();
+      byteMaskRt.dispose();
+    }
 
     // With float32-filterable or WebGL2 fallback, Float32 LUT is bound directly.
     const f32Renderer = createMockWebGPU(true);
@@ -781,6 +997,196 @@ floatPipeline.dispose();
     'atmosphere-only pipeline must run depth prepass, color pass, and final composite',
   );
   atmoPipeline.dispose();
+}
+
+// 5) Round-4 audit regressions (Findings 9 & 10):
+//    a) Finding 9 (P2): Native WebGPU [0,1] vs WebGL [-1,1] clip depth in
+//       atmosphere and motion-blur world-position reconstruction.
+{
+  const prevGPUShaderStage = globalThis.GPUShaderStage;
+  globalThis.GPUShaderStage = globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  try {
+    const stubCanvas = { width: 128, height: 128, style: {}, addEventListener() {}, removeEventListener() {} };
+
+    const buildCompositeShader = (forceWebGL) => {
+      const r = new WebGPURenderer({ antialias: false, canvas: stubCanvas, forceWebGL });
+      if (!forceWebGL) {
+        r.backend.device = {
+          features: new Set(),
+          limits: {
+            maxUniformBufferBindingSize: 65536,
+            maxStorageBufferBindingSize: 134217728,
+            maxSampledTexturesPerShaderStage: 16,
+            maxSamplersPerShaderStage: 16,
+          },
+          createBindGroupLayout: (desc) => ({ entries: desc.entries }),
+        };
+        r.backend.hasFeature = () => false;
+        r.hasFeature = () => false;
+        r.hasCompatibility = () => false;
+      }
+      const p = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 200),
+        height: 128,
+        pixelRatio: 1,
+        renderer: r,
+        samples: 0,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { atmosphere: true, enabled: true, motionBlur: true },
+          parameters: { atmosphereStrength: 0.55, motionBlurStrength: 0.55 },
+        },
+        width: 128,
+      });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), p.compositeMaterial);
+      const builder = r.backend.createNodeBuilder(mesh, r);
+      builder.scene = new THREE.Scene();
+      builder.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      builder.material = p.compositeMaterial;
+      builder.build();
+      const shader = builder.fragmentShader;
+      p.dispose();
+      return { coordinateSystem: r.coordinateSystem, shader };
+    };
+
+    const webgpuBuild = buildCompositeShader(false);
+    const webglBuild = buildCompositeShader(true);
+    assert.equal(webgpuBuild.coordinateSystem, THREE.WebGPUCoordinateSystem);
+    assert.equal(webglBuild.coordinateSystem, THREE.WebGLCoordinateSystem);
+
+    // WebGPU WGSL must pass [0,1] depth directly into clip z (no 2*depth-1 remap)
+    // in both motion blur and atmosphere, whereas WebGL GLSL MUST remap to [-1,1].
+    const wgslDirectDepthMatches = webgpuBuild.shader.match(
+      /vec4<f32>\(\s*\(\s*\(\s*nodeVarying\d+\s*\*\s*vec2<f32>\(\s*2\.0\s*\)\s*\)\s*-\s*vec2<f32>\(\s*1\.0\s*\)\s*\),\s*nodeVar\d+\.x,\s*1\.0\s*\)/g,
+    ) ?? [];
+    assert.equal(wgslDirectDepthMatches.length, 2,
+      `native WebGPU composite shader must pass [0,1] depth directly in both motion blur and atmosphere (found ${wgslDirectDepthMatches.length})`);
+    const wgslRemapMatches = webgpuBuild.shader.match(/\(\s*nodeVar\d+\.x\s*\*\s*2\.0\s*\)\s*-\s*1\.0/g) ?? [];
+    assert.equal(wgslRemapMatches.length, 0,
+      'native WebGPU composite shader must not apply 2*depth-1 remap to prepass depth');
+    const glslRemapMatches = webglBuild.shader.match(/\(\s*\(\s*nodeVar\d+\.x\s*\*\s*2\.0\s*\)\s*-\s*1\.0\s*\)/g) ?? [];
+    assert.ok(glslRemapMatches.length >= 2,
+      `WebGL composite shader must remap depth to [-1,1] in both motion blur and atmosphere (found ${glslRemapMatches.length})`);
+
+    // Mathematical round-trip of (0, 15, -20) from camera at (0, 10, 0), near=0.1, far=200
+    // using pass-depth-color.js's exact viewZToPerspectiveDepth formula and each backend's
+    // real Three.js projection matrix + shader clip-depth convention.
+    const worldTarget = new THREE.Vector3(0, 15, -20);
+    for (const coordSys of [THREE.WebGPUCoordinateSystem, THREE.WebGLCoordinateSystem]) {
+      const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 200);
+      cam.position.set(0, 10, 0);
+      cam.lookAt(0, 10, -1);
+      cam.coordinateSystem = coordSys;
+      cam.updateProjectionMatrix();
+      cam.updateMatrixWorld(true);
+
+      const viewPoint = worldTarget.clone().applyMatrix4(cam.matrixWorldInverse);
+      // Exact viewZToPerspectiveDepth from pass-depth-color.js:
+      const prepassDepth01 = ((cam.near + viewPoint.z) * cam.far) / ((cam.far - cam.near) * viewPoint.z);
+      assert.ok(Math.abs(prepassDepth01 - 0.99549775) < 1e-6);
+
+      const viewProj = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      const invViewProj = viewProj.clone().invert();
+      const clip = new THREE.Vector4(worldTarget.x, worldTarget.y, worldTarget.z, 1).applyMatrix4(viewProj);
+      const sampleUvX = (clip.x / clip.w) * 0.5 + 0.5;
+      const sampleUvY = (clip.y / clip.w) * 0.5 + 0.5;
+
+      const clipZ = coordSys === THREE.WebGPUCoordinateSystem
+        ? prepassDepth01
+        : prepassDepth01 * 2.0 - 1.0;
+      const reconstructed = new THREE.Vector4(
+        sampleUvX * 2.0 - 1.0,
+        sampleUvY * 2.0 - 1.0,
+        clipZ,
+        1.0,
+      ).applyMatrix4(invViewProj);
+      reconstructed.divideScalar(reconstructed.w);
+      const err = new THREE.Vector3(reconstructed.x, reconstructed.y, reconstructed.z).distanceTo(worldTarget);
+      assert.ok(
+        err < 1e-4,
+        `round-trip world reconstruction error for coordSys=${coordSys} must be < 1e-4, got ${err}`,
+      );
+    }
+  } finally {
+    if (prevGPUShaderStage === undefined) delete globalThis.GPUShaderStage;
+    else globalThis.GPUShaderStage = prevGPUShaderStage;
+  }
+}
+
+//    b) Finding 10 (P2): A failed final composite draw must NOT advance
+//       motion-blur history (`previousViewProjection`).
+{
+  const cam = new THREE.PerspectiveCamera(50, 16 / 9, 0.1, 200);
+  const setPose = (x) => {
+    cam.position.set(x, 0, 10);
+    cam.lookAt(x, 0, 0);
+    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld(true);
+    return new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+  };
+
+  let currentTarget = null;
+  let shouldThrowComposite = false;
+  const capturedPrevMatrices = [];
+  const clearColor = new THREE.Color(0x000000);
+  let clearAlpha = 1;
+  const mbRenderer = {
+    ...rendererProbe,
+    samples: 0,
+    shadowMap: { enabled: false },
+    getRenderTarget: () => currentTarget,
+    setRenderTarget: (rt) => { currentTarget = rt; },
+    getClearColor: (out) => out.copy(clearColor),
+    getClearAlpha: () => clearAlpha,
+    setClearColor: (c, a = 1) => { clearColor.set(c); clearAlpha = a; },
+    clear: () => {},
+    render: (renderScene) => {
+      if (renderScene === mbPipeline.compositeScene) {
+        capturedPrevMatrices.push(
+          mbPipeline.compositeMaterial.uniforms.motionBlurPreviousViewProjection.value.clone(),
+        );
+        if (shouldThrowComposite) throw new Error('injected composite failure');
+      }
+    },
+  };
+  const mbPipeline = createPostProcessingPipeline({
+    camera: cam,
+    height: 128,
+    pixelRatio: 1,
+    renderer: mbRenderer,
+    samples: 0,
+    scene: new THREE.Scene(),
+    settings: {
+      features: { enabled: true, motionBlur: true },
+      parameters: { motionBlurStrength: 0.6 },
+    },
+    width: 128,
+  });
+
+  // Frame 1: Pose A succeeds
+  const poseA = setPose(0);
+  mbPipeline.render(0.016);
+  assert.equal(capturedPrevMatrices[0].equals(poseA), true);
+
+  // Frame 2: Pose B throws inside final composite draw
+  const poseB = setPose(8);
+  shouldThrowComposite = true;
+  assert.throws(() => mbPipeline.render(0.016), /injected composite failure/);
+  assert.equal(capturedPrevMatrices[1].equals(poseA), true,
+    'failed attempt at Pose B must see Pose A as previousViewProjection');
+
+  // Retry Pose B: MUST still see Pose A (NOT B) as previousViewProjection!
+  shouldThrowComposite = false;
+  mbPipeline.render(0.016);
+  assert.equal(capturedPrevMatrices[2].equals(poseA), true,
+    'retry after failed composite must still see Pose A as previousViewProjection');
+
+  // Frame 3: Pose C now sees Pose B (committed after retry succeeded)
+  setPose(16);
+  mbPipeline.render(0.016);
+  assert.equal(capturedPrevMatrices[3].equals(poseB), true,
+    'frame after successful Pose B composite must see Pose B as previousViewProjection');
+  mbPipeline.dispose();
 }
 
 console.log(`post generator verifier passed (${signatures.size} unique results / 10,000 seeds)`);

@@ -129,6 +129,31 @@ export function fallbackPostDepthTexture() {
   return sharedFallbackDepthTexture;
 }
 
+const sharedFallbackCharacterMaskTextures = new Map();
+export function fallbackPostCharacterMaskTexture(slot = 'characterMask') {
+  let tex = sharedFallbackCharacterMaskTextures.get(slot);
+  if (!tex) {
+    tex = new THREE.DataTexture(
+      new Float32Array([0, 0, 0, 1]),
+      1,
+      1,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    tex.name = `PostProcessing.FallbackCharacterMask.${slot}`;
+    // FloatType + NearestFilter keeps the warmup-compiled WebGPU bind-group
+    // layout at `unfilterable-float` when `float32-filterable` is unavailable,
+    // so live `setCharacterMask()` accepts UnsignedByte, HalfFloat, and Float32
+    // masks without a layout mismatch (and remains texture-complete on WebGL2).
+    tex.minFilter = THREE.NearestFilter;
+    tex.magFilter = THREE.NearestFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+    sharedFallbackCharacterMaskTextures.set(slot, tex);
+  }
+  return tex;
+}
+
 function luma(color) {
   return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
@@ -173,7 +198,7 @@ export function createBloomPrefilterNodeMaterial() {
     bloomCharacterBoost: uniform(1),
     bloomCharacterSaturation: uniform(1),
     bloomThreshold: uniform(0.9),
-    tCharacterMask: texture(fallbackPostTexture('prefilterCharacterMask')),
+    tCharacterMask: texture(fallbackPostCharacterMaskTexture('prefilterCharacterMask')),
     tInput: texture(fallbackPostTexture('prefilterInput')),
     useCharacterMask: uniform(0),
   };
@@ -273,7 +298,7 @@ export function createPostCompositeNodeMaterial() {
     bloomThreshold: uniform(0.84),
     tBloom: texture(fallbackPostTexture('bloom')),
     useBloomTexture: uniform(0.0),
-    tCharacterMask: texture(fallbackPostTexture('characterMask')),
+    tCharacterMask: texture(fallbackPostCharacterMaskTexture('characterMask')),
     useCharacterMask: uniform(0.0),
     useMotionBlur: uniform(0.0),
     motionBlurStrength: uniform(0.0),
@@ -349,9 +374,31 @@ export function createPostCompositeNodeMaterial() {
     return u.tDiffuse.sample(rtUv(sampleUv)).level(0).rgb;
   });
 
+  const lutBindingState = { compiled: false, sampleType: null };
+
+  // PostProcessing.SceneDepthColor always stores forward [0, 1] window depth
+  // (0 at near, 1 at far) from pass-depth-color.js. Native WebGPU projections
+  // map clip z directly to [0, 1], WebGL maps clip z to [-1, 1], and
+  // reversed-depth projections invert [0, 1] to [1, 0].
+  const clipDepthFromWindowDepth = Fn(([fragDepth], builder) => {
+    if (builder.renderer?.reversedDepthBuffer === true) {
+      return fragDepth.oneMinus();
+    }
+    return builder.renderer?.coordinateSystem === THREE.WebGPUCoordinateSystem
+      ? fragDepth
+      : fragDepth.mul(2.0).sub(1.0);
+  });
+
+  const prepassDepthToViewZ = Fn(([fragCoordZ], builder) => {
+    const depth = builder.renderer?.reversedDepthBuffer === true
+      ? fragCoordZ.oneMinus()
+      : fragCoordZ;
+    return perspectiveDepthToViewZ(depth, u.cameraNear, u.cameraFar);
+  });
+
   const readLinearDepth = Fn(([sampleUv]) => {
     const fragCoordZ = u.tDepth.sample(rtUv(sampleUv)).level(0).x;
-    const viewZ = perspectiveDepthToViewZ(fragCoordZ, u.cameraNear, u.cameraFar);
+    const viewZ = prepassDepthToViewZ(fragCoordZ);
     return viewZToOrthographicDepth(viewZ, u.cameraNear, u.cameraFar);
   });
 
@@ -360,19 +407,33 @@ export function createPostCompositeNodeMaterial() {
   // the [0,1] normalized depth above silently disabled the whole stage.
   const readViewDistance = Fn(([sampleUv]) => {
     const fragCoordZ = u.tDepth.sample(rtUv(sampleUv)).level(0).x;
-    return perspectiveDepthToViewZ(fragCoordZ, u.cameraNear, u.cameraFar).negate();
+    return prepassDepthToViewZ(fragCoordZ).negate();
   });
 
   // World-position reconstruction from the depth prepass (same NDC math the
   // motion-blur stage uses).
   const reconstructWorldPosition = Fn(([sampleUv]) => {
     const fragDepth = u.tDepth.sample(rtUv(sampleUv)).level(0).x;
-    const ndc = vec4(sampleUv.mul(2.0).sub(1.0), fragDepth.mul(2.0).sub(1.0), 1.0);
+    const ndc = vec4(sampleUv.mul(2.0).sub(1.0), clipDepthFromWindowDepth(fragDepth), 1.0);
     const world = u.atmosphereInverseViewProjection.mul(ndc).toVar();
     return world.xyz.div(world.w);
   });
 
-  const sampleLutSlice = Fn(([color, slice]) => {
+  const sampleLutSlice = Fn(([color, slice], builder) => {
+    lutBindingState.compiled = true;
+    const isNativeWebGPU = builder.renderer?.coordinateSystem === THREE.WebGPUCoordinateSystem;
+    let f32Filterable = !isNativeWebGPU;
+    if (isNativeWebGPU) {
+      try {
+        f32Filterable = Boolean(builder.renderer?.hasFeature?.('float32-filterable'));
+      } catch {
+        f32Filterable = Boolean(builder.renderer?.backend?.hasFeature?.('float32-filterable'));
+      }
+    }
+    lutBindingState.sampleType =
+      isNativeWebGPU && !f32Filterable && u.tLut.value?.type === THREE.FloatType
+        ? 'unfilterable-float'
+        : 'float';
     const uCoord = slice.mul(u.lutSize).add(0.5).add(color.r.mul(u.lutSize.sub(1.0))).div(u.lutSize.mul(u.lutSize));
     const vCoord = float(0.5).add(color.g.mul(u.lutSize.sub(1.0))).div(u.lutSize);
     return u.tLut.sample(vec2(uCoord, vCoord)).level(0).rgb;
@@ -448,7 +509,7 @@ export function createPostCompositeNodeMaterial() {
 
     If(u.useMotionBlur.greaterThan(0.5), () => {
       const fragDepth = u.tDepth.sample(rtUv(vUv)).level(0).x;
-      const ndc = vec4(vUv.mul(2.0).sub(1.0), fragDepth.mul(2.0).sub(1.0), 1.0);
+      const ndc = vec4(vUv.mul(2.0).sub(1.0), clipDepthFromWindowDepth(fragDepth), 1.0);
       const worldPos = u.motionBlurInverseViewProjection.mul(ndc).toVar();
       worldPos.assign(worldPos.div(worldPos.w));
       const prevClip = u.motionBlurPreviousViewProjection.mul(worldPos);
@@ -579,5 +640,6 @@ export function createPostCompositeNodeMaterial() {
   })();
 
   material.uniforms = u;
+  material.userData.lutBindingState = lutBindingState;
   return material;
 }

@@ -11,6 +11,7 @@ import * as root from '../src/index.js';
 import * as lighting from '../src/lighting/index.js';
 import { createEnvironmentSunShadowPass } from '../src/environment/environmentSunShadowPass.js';
 import {
+  environmentSunShadow,
   farSunShadowMapNode,
   sampleEnvironmentSunShadow,
   sunShadowMapNode,
@@ -1103,7 +1104,27 @@ await checkAsync('shadow pass exception safety, separate far snapshots, and WebG
     assert.equal(farDrawCount, 1);
     assert.ok(farPass.casterCoverage.farTargetIds.includes('oldFar'));
 
-    // Hold camera & sun still, add a labeled far-only caster, advance through warmup + near draw.
+    // Hold camera & sun still, add a labeled far-only caster + receiver,
+    // plus move a receive-only mesh out and add a receive-only mesh in.
+    const departingReceiver = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    departingReceiver.position.set(22, 0, 0);
+    departingReceiver.castShadow = false;
+    departingReceiver.receiveShadow = true;
+    departingReceiver.userData.toonlab = { domain: 'props', targetId: 'departingReceiver' };
+    farScene.add(departingReceiver);
+    farPass.update({ camera: cam, dynamic: true });
+    assert.equal(farDrawCount, 1);
+    assert.ok(farPass.receiverCoverage.farTargetIds.includes('departingReceiver'),
+      'receive-only mesh inside published far frustum must get far receiver coverage without a far redraw');
+
+    departingReceiver.position.set(10000, 0, 0);
+    const enteringReceiver = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    enteringReceiver.position.set(22, 0, 0);
+    enteringReceiver.castShadow = false;
+    enteringReceiver.receiveShadow = true;
+    enteringReceiver.userData.toonlab = { domain: 'props', targetId: 'enteringReceiver' };
+    farScene.add(enteringReceiver);
+
     const newFar = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
     newFar.position.set(26, 0, 0);
     newFar.castShadow = true;
@@ -1119,10 +1140,14 @@ await checkAsync('shadow pass exception safety, separate far snapshots, and WebG
       'new far-only caster must not get far coverage credit before far map redraws');
     assert.ok(farPass.casterCoverage.uncoveredTargetIds.includes('newFar'),
       'new far-only caster must remain uncovered until far map redraws');
-    assert.equal(farPass.receiverCoverage.farTargetIds.includes('newFar'), false,
-      'new far-only receiver must not get far coverage credit before far map redraws');
+    assert.equal(farPass.receiverCoverage.farTargetIds.includes('newFar'), true,
+      'far receiver samples published far map at its current world position without waiting for a far redraw');
+    assert.equal(farPass.receiverCoverage.farTargetIds.includes('enteringReceiver'), true,
+      'entering receive-only mesh must gain far receiver coverage without a far redraw');
+    assert.equal(farPass.receiverCoverage.farTargetIds.includes('departingReceiver'), false,
+      'departing receive-only mesh moved outside far frustum must lose far receiver coverage');
 
-    // Explicit invalidate() forces the far map to redraw and credit newFar.
+    // Explicit invalidate() forces the far map to redraw and credit newFar as caster.
     farPass.invalidate();
     farPass.update({ camera: cam, dynamic: true });
     assert.equal(farDrawCount, 2, 'invalidate() must redraw the far map');
@@ -1234,6 +1259,492 @@ await checkAsync('shadow pass exception safety, separate far snapshots, and WebG
         `${c.label}: expected written=${c.expectedWritten}, got ${report.samples[0].written}`);
       p.dispose();
     }
+  }
+});
+
+await checkAsync('shadow pass Round-3 audit regressions (Findings 3, 4, 5, 8, 9, 10, 11, 13, 14)', async () => {
+  const makeSunAndCamera = (s) => {
+    const sun = new THREE.DirectionalLight(0xffffff, 1);
+    sun.position.set(10, 20, 10);
+    sun.castShadow = true;
+    sun.shadow.camera.left = -10;
+    sun.shadow.camera.right = 10;
+    sun.shadow.camera.top = 10;
+    sun.shadow.camera.bottom = -10;
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 60;
+    s.add(sun);
+    const cam = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+    cam.position.set(0, 5, 10);
+    cam.lookAt(0, 0, 0);
+    cam.updateMatrixWorld(true);
+    return { cam, sun };
+  };
+
+  const makeStubRenderer = (overrides = {}) => {
+    let currentTarget = null;
+    const clearColor = new THREE.Color(0x000000);
+    let clearAlpha = 1;
+    return {
+      coordinateSystem: THREE.WebGPUCoordinateSystem,
+      isWebGPURenderer: true,
+      shadowMap: { enabled: false },
+      getRenderTarget: () => currentTarget,
+      setRenderTarget: (t) => { currentTarget = t; },
+      getClearColor: (out) => out.copy(clearColor),
+      getClearAlpha: () => clearAlpha,
+      setClearColor: (c, a = 1) => { clearColor.set(c); clearAlpha = a; },
+      clear: () => {},
+      render: () => {},
+      ...overrides,
+    };
+  };
+
+  // Finding 3 (P3): 135,000 labeled receive-only meshes must publish without
+  // throwing RangeError: Maximum call stack size exceeded.
+  {
+    const hugeScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(hugeScene);
+    const sharedGeo = new THREE.BoxGeometry(1, 1, 1);
+    const sharedMat = new THREE.MeshStandardMaterial();
+    const caster = new THREE.Mesh(sharedGeo, sharedMat);
+    caster.castShadow = true;
+    hugeScene.add(caster);
+    for (let i = 0; i < 135_000; i += 1) {
+      const m = new THREE.Mesh(sharedGeo, sharedMat);
+      m.castShadow = false;
+      m.receiveShadow = true;
+      m.userData.toonlab = { domain: 'props', targetId: 'bulk' };
+      hugeScene.add(m);
+    }
+    const pass = createEnvironmentSunShadowPass({ renderer: makeStubRenderer(), scene: hugeScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true }); // publish
+    assert.equal(pass.renderCount, 1, '135,000-mesh snapshot publication must complete with renderCount === 1');
+    assert.equal(pass.health.ok, true);
+    pass.dispose();
+    sharedGeo.dispose();
+    sharedMat.dispose();
+  }
+
+  // Finding 4 (P2): Failed shadow resize must NOT dispose the live published
+  // target or desynchronize teardown ownership.
+  {
+    const resizeScene = new THREE.Scene();
+    const { cam, sun } = makeSunAndCamera(resizeScene);
+    sun.shadow.mapSize.set(2048, 2048);
+    const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    box.castShadow = true;
+    resizeScene.add(box);
+
+    let shouldThrow = false;
+    const r = makeStubRenderer({
+      render: () => {
+        if (shouldThrow) throw new Error('injected resize draw failure');
+      },
+    });
+    const pass = createEnvironmentSunShadowPass({ renderer: r, scene: resizeScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true }); // first publication at 2048
+    assert.equal(pass.health.ok, true);
+    assert.equal(pass.renderCount, 1);
+
+    const publishedNearTarget = pass.nearShadowTarget;
+    const publishedFarTarget = pass.farShadowTarget;
+    const publishedNearTexture = pass.shadowTexture;
+    const publishedFarTexture = pass.farShadowTexture;
+    let oldNearDisposals = 0;
+    let oldFarDisposals = 0;
+    publishedNearTarget.addEventListener('dispose', () => { oldNearDisposals += 1; });
+    publishedFarTarget.addEventListener('dispose', () => { oldFarDisposals += 1; });
+
+    sun.shadow.mapSize.set(1024, 1024);
+    shouldThrow = true;
+    assert.throws(() => pass.update({ camera: cam, dynamic: true }), /injected resize draw failure/);
+    assert.equal(oldNearDisposals, 0, 'failed resize must NOT dispose previous published near target');
+    assert.equal(oldFarDisposals, 0, 'failed resize must NOT dispose previous published far target');
+    assert.equal(pass.shadowTexture, publishedNearTexture,
+      'failed resize must retain previous live shadowTexture');
+    assert.equal(sunShadowMapNode().value, publishedNearTexture,
+      'receiver binding must still reference the live previous near texture');
+    assert.equal(farSunShadowMapNode().value, publishedFarTexture,
+      'receiver binding must still reference the live previous far texture');
+    assert.equal(pass.health.ok, true);
+
+    // Retry succeeds, publishes 1024 targets, and disposes the superseded 2048 targets.
+    shouldThrow = false;
+    pass.update({ camera: cam, dynamic: true });
+    assert.equal(pass.nearShadowTarget.width, 1024);
+    assert.equal(pass.farShadowTarget.width, 1024);
+    assert.equal(oldNearDisposals, 1, 'successful resize must dispose superseded near target');
+    assert.equal(oldFarDisposals, 1, 'successful resize must dispose superseded far target');
+
+    // Another failed resize followed by dispose() must cleanly unbind the live 1024 target.
+    const live1024Texture = pass.shadowTexture;
+    let live1024Disposals = 0;
+    pass.nearShadowTarget.addEventListener('dispose', () => { live1024Disposals += 1; });
+    sun.shadow.mapSize.set(512, 512);
+    shouldThrow = true;
+    assert.throws(() => pass.update({ camera: cam, dynamic: true }), /injected resize draw failure/);
+    assert.equal(sunShadowMapNode().value, live1024Texture);
+    pass.dispose();
+    assert.equal(live1024Disposals, 1, 'disposing after failed resize must dispose the live published target');
+    assert.notEqual(sunShadowMapNode().value, live1024Texture,
+      'disposing after failed resize must unbind the live published target back to fallback');
+    assert.equal(environmentSunShadow.ready.value, false);
+  }
+
+  // Finding 5 (P2): Moving an existing far-only caster during `dynamic: true`
+  // with fixed camera & sun must trigger a far redraw at its new transform.
+  {
+    const dynScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(dynScene);
+    const nearCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    nearCaster.position.set(0, 0, 0);
+    nearCaster.castShadow = true;
+    dynScene.add(nearCaster);
+
+    const farCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    farCaster.position.set(22, 0, 0);
+    farCaster.castShadow = true;
+    farCaster.userData.toonlab = { domain: 'props', targetId: 'movingFarCaster' };
+    dynScene.add(farCaster);
+
+    let currentTarget = null;
+    const farDrawPositions = [];
+    const dynRenderer = makeStubRenderer({
+      getRenderTarget: () => currentTarget,
+      setRenderTarget: (t) => { currentTarget = t; },
+      render: () => {
+        if (currentTarget?.texture?.name === 'EnvironmentSunShadow.FarDepth') {
+          farDrawPositions.push(farCaster.matrixWorld.elements[12]);
+        }
+      },
+    });
+
+    const pass = createEnvironmentSunShadowPass({ renderer: dynRenderer, scene: dynScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true }); // initial near + far
+    assert.deepEqual(farDrawPositions, [22]);
+
+    // Moving a near-only caster inside near frustum does not force unnecessary far redraws.
+    nearCaster.position.set(1, 0, 0);
+    pass.update({ camera: cam, dynamic: true });
+    assert.deepEqual(farDrawPositions, [22], 'near-only motion must not churn the far cascade');
+
+    // Moving an existing far-only caster with fixed camera & sun triggers a dynamic far redraw.
+    farCaster.position.set(35, 0, 0);
+    pass.update({ camera: cam, dynamic: true });
+    assert.deepEqual(farDrawPositions, [22, 35],
+      'moving an existing far-only caster during dynamic:true must redraw the far map at x=35');
+
+    // Stationary subsequent frames skip redundant far redraws.
+    pass.update({ camera: cam, dynamic: true });
+    assert.deepEqual(farDrawPositions, [22, 35]);
+    pass.dispose();
+  }
+
+  // Finding 8 (P2): Shadow-pass disposal disposes every pass-created depth
+  // material variant once and NEVER disposes host-supplied customDepthMaterial.
+  {
+    const matScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(matScene);
+
+    const normalMat = new THREE.MeshStandardMaterial();
+    const normalCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), normalMat);
+    normalCaster.castShadow = true;
+    matScene.add(normalCaster);
+
+    const coupledVariant = new THREE.MeshBasicMaterial();
+    const coupledMat = new THREE.MeshStandardMaterial();
+    coupledMat.userData.createDepthColorVariant = () => coupledVariant;
+    const coupledCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), coupledMat);
+    coupledCaster.castShadow = true;
+    matScene.add(coupledCaster);
+
+    const hostCustomDepth = new THREE.MeshBasicMaterial();
+    const customCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    customCaster.castShadow = true;
+    customCaster.customDepthMaterial = hostCustomDepth;
+    matScene.add(customCaster);
+
+    let capturedNormalDepth = null;
+    const matRenderer = makeStubRenderer({
+      render: () => {
+        if (!capturedNormalDepth && normalCaster.material !== normalMat) {
+          capturedNormalDepth = normalCaster.material;
+        }
+      },
+    });
+
+    const pass = createEnvironmentSunShadowPass({ renderer: matRenderer, scene: matScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true });
+    assert.ok(capturedNormalDepth, 'normal caster must use a pass-created depth variant during draw');
+    assert.equal(normalCaster.material, normalMat, 'host material must be restored after draw');
+
+    let normalDepthDisposals = 0;
+    let coupledDepthDisposals = 0;
+    let hostCustomDisposals = 0;
+    capturedNormalDepth.addEventListener('dispose', () => { normalDepthDisposals += 1; });
+    coupledVariant.addEventListener('dispose', () => { coupledDepthDisposals += 1; });
+    hostCustomDepth.addEventListener('dispose', () => { hostCustomDisposals += 1; });
+
+    pass.dispose();
+    pass.dispose(); // idempotency check
+    assert.equal(normalDepthDisposals, 1, 'pass-created depth variant must emit exactly one dispose event');
+    assert.equal(coupledDepthDisposals, 1, 'createDepthColorVariant result must emit exactly one dispose event');
+    assert.equal(hostCustomDisposals, 0, 'host-supplied customDepthMaterial must never be disposed by pass');
+    hostCustomDepth.dispose();
+  }
+
+  // Finding 9 (P2): Disposing an older superseded pass A preserves live
+  // replacement pass B's bound textures and readiness.
+  {
+    const makeSimpleScene = () => {
+      const s = new THREE.Scene();
+      const { cam } = makeSunAndCamera(s);
+      const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+      box.castShadow = true;
+      s.add(box);
+      return { cam, s };
+    };
+    const { s: sceneA, cam: camA } = makeSimpleScene();
+    const { s: sceneB, cam: camB } = makeSimpleScene();
+    const passA = createEnvironmentSunShadowPass({ renderer: makeStubRenderer(), scene: sceneA });
+    const passB = createEnvironmentSunShadowPass({ renderer: makeStubRenderer(), scene: sceneB });
+
+    passA.update({ camera: camA, dynamic: true }); // warmup A
+    passA.update({ camera: camA, dynamic: true }); // publish A
+    assert.equal(passA.health.ok, true);
+
+    passB.update({ camera: camB, dynamic: true }); // warmup B
+    passB.update({ camera: camB, dynamic: true }); // publish B
+    assert.equal(passB.health.ok, true);
+    assert.equal(sunShadowMapNode().value, passB.shadowTexture);
+    assert.equal(farSunShadowMapNode().value, passB.farShadowTexture);
+
+    // Disposing superseded A must NOT clear B's readiness or bound textures.
+    passA.dispose();
+    assert.equal(passA.ready, false);
+    assert.equal(passA.health.ok, false);
+    assert.equal(sunShadowMapNode().value, passB.shadowTexture,
+      'disposing older pass A must keep replacement pass B near texture bound');
+    assert.equal(farSunShadowMapNode().value, passB.farShadowTexture,
+      'disposing older pass A must keep replacement pass B far texture bound');
+    assert.equal(environmentSunShadow.ready.value, true,
+      'disposing older pass A must not clear global ready flag owned by pass B');
+    assert.equal(environmentSunShadow.farReady.value, true,
+      'disposing older pass A must not clear global farReady flag owned by pass B');
+    assert.equal(passB.ready, true);
+    assert.equal(passB.health.ok, true);
+    assert.equal(passB.health.farReady, true);
+
+    passB.dispose();
+    assert.equal(environmentSunShadow.ready.value, false);
+    assert.equal(environmentSunShadow.farReady.value, false);
+  }
+
+  // Finding 10 (P2): InstancedMesh coverage uses object boundingSphere (not source geometry sphere).
+  {
+    const instScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(instScene);
+
+    const visibleControl = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    visibleControl.castShadow = true;
+    visibleControl.userData.toonlab = { domain: 'props', targetId: 'controlBox' };
+    instScene.add(visibleControl);
+
+    const instMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial(), 1);
+    instMesh.setMatrixAt(0, new THREE.Matrix4().makeTranslation(10000, 0, 0));
+    instMesh.instanceMatrix.needsUpdate = true;
+    instMesh.castShadow = true;
+    instMesh.receiveShadow = true;
+    instMesh.userData.toonlab = { domain: 'props', targetId: 'farOutInstanced' };
+    instScene.add(instMesh);
+
+    const instRenderer = makeStubRenderer({
+      readRenderTargetPixelsAsync: async (_t, _x, _y, w, h) => {
+        const buf = new Float32Array(w * h * 4);
+        buf.fill(0.5);
+        return buf;
+      },
+    });
+    const pass = createEnvironmentSunShadowPass({ renderer: instRenderer, scene: instScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true });
+
+    assert.ok(pass.casterCoverage.uncoveredTargetIds.includes('farOutInstanced'),
+      'InstancedMesh with sole instance at x=10000 must be uncovered as caster');
+    assert.equal(pass.casterCoverage.nearTargetIds.includes('farOutInstanced'), false);
+    assert.equal(pass.casterCoverage.farTargetIds.includes('farOutInstanced'), false);
+    assert.ok(pass.receiverCoverage.uncoveredTargetIds.includes('farOutInstanced'),
+      'InstancedMesh with sole instance at x=10000 must be uncovered as receiver');
+    const depth = await pass.inspectDepthContent({ radius: 1 });
+    assert.equal(
+      depth.samples.some((sample) => sample.targetId === 'farOutInstanced'),
+      false,
+      'out-of-frustum InstancedMesh must contribute no depth sample point',
+    );
+    assert.equal(
+      depth.samples.some((sample) => sample.targetId === 'controlBox'),
+      true,
+      'positive control caster must still contribute a depth sample point',
+    );
+
+    // Moving the instance back inside the near frustum updates InstancedMesh bounds cleanly.
+    instMesh.setMatrixAt(0, new THREE.Matrix4().makeTranslation(0, 0, 0));
+    instMesh.instanceMatrix.needsUpdate = true;
+    pass.update({ camera: cam, dynamic: true });
+    assert.ok(pass.casterCoverage.nearTargetIds.includes('farOutInstanced'),
+      'InstancedMesh moved into near frustum must gain near coverage');
+    pass.dispose();
+  }
+
+  // Finding 11 (P2): Invisible material (`material.visible === false`) must NOT
+  // receive caster coverage credit or contribute depth samples.
+  {
+    const visScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(visScene);
+
+    const hiddenMat = new THREE.MeshStandardMaterial();
+    hiddenMat.visible = false;
+    const hiddenCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), hiddenMat);
+    hiddenCaster.castShadow = true;
+    hiddenCaster.userData.toonlab = { domain: 'props', targetId: 'hiddenMaterialCaster' };
+    visScene.add(hiddenCaster);
+
+    const visibleCaster = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    visibleCaster.castShadow = true;
+    visibleCaster.userData.toonlab = { domain: 'props', targetId: 'visibleMaterialCaster' };
+    visScene.add(visibleCaster);
+
+    const visRenderer = makeStubRenderer({
+      readRenderTargetPixelsAsync: async (_t, _x, _y, w, h) => {
+        const buf = new Float32Array(w * h * 4);
+        buf.fill(0.5);
+        return buf;
+      },
+    });
+    const pass = createEnvironmentSunShadowPass({ renderer: visRenderer, scene: visScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true });
+
+    assert.equal(pass.casterCoverage.nearTargetIds.includes('hiddenMaterialCaster'), false,
+      'material.visible=false caster must not appear in nearTargetIds');
+    assert.equal(pass.casterCoverage.coveredTargetIds.includes('hiddenMaterialCaster'), false,
+      'material.visible=false caster must not appear in coveredTargetIds');
+    assert.equal(pass.casterCoverage.eligibleTargetIds.includes('hiddenMaterialCaster'), false,
+      'material.visible=false caster must not appear in eligibleTargetIds');
+    assert.ok(pass.casterCoverage.nearTargetIds.includes('visibleMaterialCaster'),
+      'visible positive-control caster must remain covered');
+    const depth = await pass.inspectDepthContent({ radius: 1 });
+    assert.equal(
+      depth.samples.some((sample) => sample.targetId === 'hiddenMaterialCaster'),
+      false,
+      'hidden-material caster must contribute no depth sample point',
+    );
+    assert.equal(
+      depth.samples.some((sample) => sample.targetId === 'visibleMaterialCaster'),
+      true,
+    );
+    pass.dispose();
+  }
+
+  // Finding 13 (P2): Shadow pass restores target identity, active cube face,
+  // and active mipmap level on real Three.js renderer target state.
+  {
+    const stubCanvas = { width: 128, height: 128, style: {}, addEventListener() {}, removeEventListener() {} };
+    const realRenderer = new WebGPURenderer({ antialias: false, canvas: stubCanvas });
+    const clearColor = new THREE.Color(0x000000);
+    let clearAlpha = 1;
+    let shouldThrow = false;
+    realRenderer.getClearColor = (out) => out.copy(clearColor);
+    realRenderer.getClearAlpha = () => clearAlpha;
+    realRenderer.setClearColor = (c, a = 1) => { clearColor.set(c); clearAlpha = a; };
+    realRenderer.clear = () => {};
+    realRenderer.render = () => {
+      if (shouldThrow) throw new Error('injected cube-state draw failure');
+    };
+
+    const cubeScene = new THREE.Scene();
+    const { cam } = makeSunAndCamera(cubeScene);
+    const box = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+    box.castShadow = true;
+    cubeScene.add(box);
+
+    const cubeRT = new THREE.WebGLCubeRenderTarget(32);
+    realRenderer.setRenderTarget(cubeRT, 3, 1);
+
+    const pass = createEnvironmentSunShadowPass({ renderer: realRenderer, scene: cubeScene });
+    pass.update({ camera: cam, dynamic: true }); // warmup
+    pass.update({ camera: cam, dynamic: true }); // success draw
+    assert.equal(realRenderer.getRenderTarget(), cubeRT, 'target identity must be restored');
+    assert.equal(realRenderer.getActiveCubeFace(), 3, 'active cube face must be restored');
+    assert.equal(realRenderer.getActiveMipmapLevel(), 1, 'active mipmap level must be restored');
+
+    shouldThrow = true;
+    assert.throws(() => pass.update({ camera: cam, dynamic: true }), /injected cube-state draw failure/);
+    assert.equal(realRenderer.getRenderTarget(), cubeRT, 'target identity must be restored on throw');
+    assert.equal(realRenderer.getActiveCubeFace(), 3, 'active cube face must be restored on throw');
+    assert.equal(realRenderer.getActiveMipmapLevel(), 1, 'active mipmap level must be restored on throw');
+    pass.dispose();
+    cubeRT.dispose();
+  }
+
+  // Finding 14 (P3): Failed redraw must NOT mutate committed coverage frusta
+  // for lazy getters (both eager-read and lazy-read orderings must match).
+  {
+    const runOrdering = (readBeforeFailure) => {
+      const s = new THREE.Scene();
+      const { cam, sun } = makeSunAndCamera(s);
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.toonlab = { domain: 'props', targetId: 'one' };
+      s.add(mesh);
+
+      let shouldThrow = false;
+      const r = makeStubRenderer({
+        render: () => {
+          if (shouldThrow) throw new Error('injected redraw failure');
+        },
+      });
+      const pass = createEnvironmentSunShadowPass({
+        farCascade: false,
+        renderer: r,
+        scene: s,
+        trackCoverage: false,
+      });
+      pass.update({ camera: cam, dynamic: true }); // warmup
+      pass.update({ camera: cam, dynamic: true }); // first draw covering 'one'
+      assert.equal(pass.renderCount, 1);
+
+      if (readBeforeFailure) {
+        assert.deepEqual(pass.casterCoverage.nearTargetIds, ['one']);
+        assert.deepEqual(pass.receiverCoverage.nearTargetIds, ['one']);
+      }
+
+      // Move sun & target 10,000 units away and fail the redraw.
+      sun.position.set(10010, 20, 10);
+      sun.target.position.set(10000, 0, 0);
+      shouldThrow = true;
+      assert.throws(() => pass.update({ camera: cam, dynamic: true }), /injected redraw failure/);
+      assert.equal(pass.renderCount, 1);
+
+      const result = {
+        casterNear: [...pass.casterCoverage.nearTargetIds],
+        receiverNear: [...pass.receiverCoverage.nearTargetIds],
+      };
+      pass.dispose();
+      return result;
+    };
+
+    const eagerResult = runOrdering(true);
+    const lazyResult = runOrdering(false);
+    assert.deepEqual(eagerResult, { casterNear: ['one'], receiverNear: ['one'] });
+    assert.deepEqual(lazyResult, eagerResult,
+      'lazy coverage first read after a failed redraw must match eager coverage from the last completed draw');
   }
 });
 

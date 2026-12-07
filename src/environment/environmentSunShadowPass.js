@@ -62,6 +62,47 @@ function resolveShadowTargetType(renderer, requestedType) {
   return supportsFloat32Filterable(renderer) ? type : THREE.FloatType;
 }
 
+let activeNearOwner = null;
+let activeFarOwner = null;
+
+function createShadowRenderTarget(size, name, type) {
+  const target = new THREE.WebGLRenderTarget(size, size, {
+    depthBuffer: true,
+    stencilBuffer: false,
+  });
+  target.texture.name = name;
+  target.texture.type = type;
+  target.texture.minFilter = THREE.NearestFilter;
+  target.texture.magFilter = THREE.NearestFilter;
+  target.texture.generateMipmaps = false;
+  return target;
+}
+
+function isSphereContainedInFrustum(frustum, sphere) {
+  const planes = frustum.planes;
+  const center = sphere.center;
+  const radius = sphere.radius;
+  for (let i = 0; i < 6; i += 1) {
+    if (planes[i].distanceToPoint(center) < radius) return false;
+  }
+  return true;
+}
+
+function hasCasterTransformChanged(object, prevState) {
+  if (object.isInstancedMesh) {
+    const version = object.instanceMatrix?.version ?? 0;
+    if (version !== prevState.instanceVersion || object.count !== prevState.instanceCount) {
+      return true;
+    }
+  }
+  const current = object.matrixWorld.elements;
+  const prev = prevState.elements;
+  for (let i = 0; i < 16; i += 1) {
+    if (prev[i] !== current[i] && Math.abs(current[i] - prev[i]) > 1e-6) return true;
+  }
+  return false;
+}
+
 export function createEnvironmentSunShadowPass({
   farCascade = true,
   renderer,
@@ -73,21 +114,30 @@ export function createEnvironmentSunShadowPass({
     throw new Error('createEnvironmentSunShadowPass requires { renderer, scene }.');
   }
 
+  const passOwner = Symbol('EnvironmentSunShadowPass');
   const isNodeBackend = Boolean(renderer.isWebGPURenderer);
   const useFarCascade = Boolean(farCascade);
   const requestedTargetType = targetType ?? THREE.FloatType;
+  let disposed = false;
   let shadowTarget = null;
   let farShadowTarget = null;
+  let hasRenderedFar = false;
   let casterCoverageDirty = false;
   let receiverCoverageDirty = false;
+  // Committed matrices/frusta from the last completed draw; lazy coverage
+  // getters and public diagnostics read ONLY these so a failed redraw attempt
+  // never mutates diagnostics for the last published pass.
   const shadowMatrix = new THREE.Matrix4();
-  const farShadowMatrix = new THREE.Matrix4();
   const lastFarRenderedMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
-  const nearCoverageMatrix = new THREE.Matrix4();
-  const farCoverageMatrix = new THREE.Matrix4();
   const nearCoverageFrustum = new THREE.Frustum();
-  const farCoverageFrustum = new THREE.Frustum();
   const farRenderedCoverageFrustum = new THREE.Frustum();
+  // Working scratch matrices/frusta written during update() before draw success.
+  const workingShadowMatrix = new THREE.Matrix4();
+  const farShadowMatrix = new THREE.Matrix4();
+  const workingNearCoverageMatrix = new THREE.Matrix4();
+  const workingFarCoverageMatrix = new THREE.Matrix4();
+  const workingNearCoverageFrustum = new THREE.Frustum();
+  const workingFarCoverageFrustum = new THREE.Frustum();
   const coverageSphere = new THREE.Sphere();
   const projectedCoverageCenter = new THREE.Vector3();
   const farShadowCamera = new THREE.OrthographicCamera();
@@ -96,6 +146,8 @@ export function createEnvironmentSunShadowPass({
   const lightDirection = new THREE.Vector3();
   const depthMaterialCache = new WeakMap();
   const skinnedDepthMaterialCache = new WeakMap();
+  const createdDepthMaterials = new Set();
+  const cachedInstanceBoundsState = new WeakMap();
   // Swapped material (or material ARRAY) per mesh, keyed by the source
   // material identity: handing the renderer a fresh array every frame churns
   // its render-object cache, destroying object uniform buffers that queued
@@ -103,10 +155,11 @@ export function createEnvironmentSunShadowPass({
   const meshSwapCache = new WeakMap();
   const materialRestores = [];
   const visibilityRestores = [];
-  const nearCasterSnapshots = [];
-  const nearReceiverSnapshots = [];
-  const farCasterSnapshots = [];
-  const farReceiverSnapshots = [];
+  let nearCasterSnapshots = [];
+  let receiverSnapshots = [];
+  let farCasterSnapshots = [];
+  let farDrawnCasters = new WeakMap();
+  let drawnFarRelevantCount = 0;
   let lastPassUsedFarCascade = false;
   // A mesh must render once with its primary material before an offscreen pass
   // substitutes a depth variant. WebGPU otherwise may retire the primary
@@ -162,25 +215,51 @@ export function createEnvironmentSunShadowPass({
     return null;
   }
 
+  function computeWorldBoundingSphere(object, outSphere) {
+    if (object.isInstancedMesh) {
+      const instanceVersion = object.instanceMatrix?.version ?? 0;
+      const prevState = cachedInstanceBoundsState.get(object);
+      if (
+        object.boundingSphere === null ||
+        (prevState && (prevState.version !== instanceVersion || prevState.count !== object.count))
+      ) {
+        if (typeof object.computeBoundingSphere === 'function') {
+          object.computeBoundingSphere();
+        }
+      }
+      cachedInstanceBoundsState.set(object, { count: object.count, version: instanceVersion });
+      if (!object.boundingSphere || object.boundingSphere.isEmpty()) return false;
+      outSphere.copy(object.boundingSphere).applyMatrix4(object.matrixWorld);
+      return !outSphere.isEmpty();
+    }
+    const geometry = object.geometry;
+    if (!geometry) return false;
+    if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+    if (!geometry.boundingSphere || geometry.boundingSphere.isEmpty()) return false;
+    outSphere.copy(geometry.boundingSphere).applyMatrix4(object.matrixWorld);
+    return !outSphere.isEmpty();
+  }
+
+  function isObjectFarRelevant(object, nearFrustum, farFrustum) {
+    if (!computeWorldBoundingSphere(object, coverageSphere)) return false;
+    return farFrustum.intersectsSphere(coverageSphere) &&
+      !isSphereContainedInFrustum(nearFrustum, coverageSphere);
+  }
+
   function snapshotMeshForCoverage(object, bucket) {
     const target = styleTargetFor(object);
     if (!target) return;
-    const geometry = object.geometry;
     let hasBounds = false;
     let cx = 0;
     let cy = 0;
     let cz = 0;
     let radius = 0;
-    if (geometry) {
-      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
-      if (geometry.boundingSphere) {
-        coverageSphere.copy(geometry.boundingSphere).applyMatrix4(object.matrixWorld);
-        hasBounds = true;
-        cx = coverageSphere.center.x;
-        cy = coverageSphere.center.y;
-        cz = coverageSphere.center.z;
-        radius = coverageSphere.radius;
-      }
+    if (computeWorldBoundingSphere(object, coverageSphere)) {
+      hasBounds = true;
+      cx = coverageSphere.center.x;
+      cy = coverageSphere.center.y;
+      cz = coverageSphere.center.z;
+      radius = coverageSphere.radius;
     }
     bucket.push({
       cx,
@@ -300,7 +379,7 @@ export function createEnvironmentSunShadowPass({
   }
 
   async function inspectDepthContent({ radius = 6 } = {}) {
-    if (!environmentSunShadow.ready.value || typeof renderer.readRenderTargetPixelsAsync !== 'function') {
+    if (disposed || !environmentSunShadow.ready.value || typeof renderer.readRenderTargetPixelsAsync !== 'function') {
       return Object.freeze({ ready: false, sampleCount: 0, writtenSampleCount: 0 });
     }
     if (casterCoverageDirty) {
@@ -358,7 +437,7 @@ export function createEnvironmentSunShadowPass({
     const near = new Set();
     const far = new Set();
     const byDomain = new Map();
-    for (const entry of nearReceiverSnapshots) {
+    for (const entry of receiverSnapshots) {
       const { id } = entry;
       let domain = byDomain.get(entry.domain);
       if (!domain) {
@@ -374,19 +453,11 @@ export function createEnvironmentSunShadowPass({
         near.add(id);
         domain.near.add(id);
       }
-    }
-    if (lastPassUsedFarCascade) {
-      for (const entry of farReceiverSnapshots) {
-        if (!entry.hasBounds) continue;
-        const { id } = entry;
-        const domain = byDomain.get(entry.domain);
-        if (!domain?.eligible.has(id)) continue;
-        coverageSphere.center.set(entry.cx, entry.cy, entry.cz);
-        coverageSphere.radius = entry.radius;
-        if (farRenderedCoverageFrustum.intersectsSphere(coverageSphere)) {
-          far.add(id);
-          domain.far.add(id);
-        }
+      // Receivers sample the published far map at their current world position;
+      // unlike far casters, they do not need a fresh far draw to be covered.
+      if (lastPassUsedFarCascade && farRenderedCoverageFrustum.intersectsSphere(coverageSphere)) {
+        far.add(id);
+        domain.far.add(id);
       }
     }
     const covered = new Set([...near, ...far]);
@@ -458,12 +529,29 @@ export function createEnvironmentSunShadowPass({
         depthMaterial.side = material?.shadowSide ?? shadowSideFor[material?.side] ?? THREE.DoubleSide;
       }
       cache.set(material, depthMaterial);
+      if (depthMaterial && depthMaterial !== material) {
+        createdDepthMaterials.add(depthMaterial);
+      }
     }
     // three's WebGLShadowMap skips invisible source materials per group
     // (multi-material building meshes carry their opened window panes as a
     // hidden group); keep the depth replacement in step every update.
     depthMaterial.visible = material?.visible !== false;
     return depthMaterial;
+  }
+
+  function ownsNearPublication() {
+    return Boolean(
+      activeNearOwner === passOwner ||
+      (shadowTarget && sunShadowMapNode().value === shadowTarget.texture),
+    );
+  }
+
+  function ownsFarPublication() {
+    return Boolean(
+      activeFarOwner === passOwner ||
+      (farShadowTarget && farSunShadowMapNode().value === farShadowTarget.texture),
+    );
   }
 
   // Static scenes render the shadow map once: r185's render-object
@@ -478,7 +566,7 @@ export function createEnvironmentSunShadowPass({
   }
 
   function update({ camera = null, dynamic = false } = {}) {
-    if (!isNodeBackend) return;
+    if (!isNodeBackend || disposed) return;
 
     // Note: renderer.shadowMap stays DISABLED on the node backends (the labs
     // gate it) — three's own shadow-map pass would re-render every skinned
@@ -487,8 +575,14 @@ export function createEnvironmentSunShadowPass({
     // drives this pass.
     const sun = findShadowSun();
     if (!sun) {
-      environmentSunShadow.ready.value = false;
-      environmentSunShadow.farReady.value = false;
+      if (ownsNearPublication() || activeNearOwner === null) {
+        environmentSunShadow.ready.value = false;
+        if (activeNearOwner === passOwner) activeNearOwner = null;
+      }
+      if (ownsFarPublication() || activeFarOwner === null) {
+        environmentSunShadow.farReady.value = false;
+        if (activeFarOwner === passOwner) activeFarOwner = null;
+      }
       lastCasterCount = 0;
       lastFailure = 'no visible DirectionalLight with castShadow in the scene';
       return;
@@ -512,56 +606,38 @@ export function createEnvironmentSunShadowPass({
     let nextRenderSignature = '';
     if (!dynamic) {
       const signature = renderSignature(sun);
-      if (signature === lastRenderSignature && environmentSunShadow.ready.value) return;
+      const isPublishedNear = Boolean(
+        shadowTarget &&
+        sunShadowMapNode().value === shadowTarget.texture &&
+        environmentSunShadow.ready.value,
+      );
+      if (signature === lastRenderSignature && isPublishedNear) return;
       nextRenderSignature = signature;
     }
 
     const resolvedTargetType = resolveShadowTargetType(renderer, requestedTargetType);
     const shadow = sun.shadow;
     const mapSize = Math.max(shadow.mapSize?.x ?? 2048, 1);
+    // Stage replacement targets in locals and defer disposal of the previously
+    // published targets until the new draw succeeds so a failed resize draw
+    // never leaves a disposed texture bound as ready.
+    let nextShadowTarget = shadowTarget;
+    let createdShadowTarget = false;
     if (!shadowTarget || shadowTarget.width !== mapSize || shadowTarget.texture.type !== resolvedTargetType) {
-      shadowTarget?.dispose();
-      shadowTarget = new THREE.WebGLRenderTarget(mapSize, mapSize, {
-        depthBuffer: true,
-        stencilBuffer: false,
-      });
-      shadowTarget.texture.name = 'EnvironmentSunShadow.Depth';
-      shadowTarget.texture.type = resolvedTargetType;
-      shadowTarget.texture.minFilter = THREE.NearestFilter;
-      shadowTarget.texture.magFilter = THREE.NearestFilter;
-      shadowTarget.texture.generateMipmaps = false;
+      nextShadowTarget = createShadowRenderTarget(mapSize, 'EnvironmentSunShadow.Depth', resolvedTargetType);
+      createdShadowTarget = true;
     }
     // Keep both cascade targets at the same dimensions when far cascade is
     // enabled. Compact scenes can pass farCascade: false to cut shadow VRAM
     // in half and avoid the far-cascade render pass.
     const farMapSize = mapSize;
+    let nextFarShadowTarget = farShadowTarget;
+    let createdFarShadowTarget = false;
     if (useFarCascade) {
       if (!farShadowTarget || farShadowTarget.width !== farMapSize || farShadowTarget.texture.type !== resolvedTargetType) {
-        farShadowTarget?.dispose();
-        farShadowTarget = new THREE.WebGLRenderTarget(farMapSize, farMapSize, {
-          depthBuffer: true,
-          stencilBuffer: false,
-        });
-        farShadowTarget.texture.name = 'EnvironmentSunShadow.FarDepth';
-        farShadowTarget.texture.type = resolvedTargetType;
-        farShadowTarget.texture.minFilter = THREE.NearestFilter;
-        farShadowTarget.texture.magFilter = THREE.NearestFilter;
-        farShadowTarget.texture.generateMipmaps = false;
-        environmentSunShadow.farReady.value = false;
+        nextFarShadowTarget = createShadowRenderTarget(farMapSize, 'EnvironmentSunShadow.FarDepth', resolvedTargetType);
+        createdFarShadowTarget = true;
       }
-    } else if (farShadowTarget) {
-      if (farSunShadowMapNode().value === farShadowTarget.texture) {
-        farSunShadowMapNode().value = fallbackFarSunShadowTexture();
-      }
-      farShadowTarget.dispose();
-      farShadowTarget = null;
-      farCasterSnapshots.length = 0;
-      farReceiverSnapshots.length = 0;
-      environmentSunShadow.farReady.value = false;
-    } else {
-      farCasterSnapshots.length = 0;
-      farReceiverSnapshots.length = 0;
-      environmentSunShadow.farReady.value = false;
     }
 
     // The sun rig frames the light's orthographic shadow camera bounds, but
@@ -575,16 +651,16 @@ export function createEnvironmentSunShadowPass({
     shadowCamera.coordinateSystem = renderer.coordinateSystem;
     shadowCamera.updateProjectionMatrix();
     shadowCamera.updateMatrixWorld(true);
-    nearCoverageMatrix.multiplyMatrices(
+    workingNearCoverageMatrix.multiplyMatrices(
       shadowCamera.projectionMatrix,
       shadowCamera.matrixWorldInverse,
     );
-    nearCoverageFrustum.setFromProjectionMatrix(
-      nearCoverageMatrix,
+    workingNearCoverageFrustum.setFromProjectionMatrix(
+      workingNearCoverageMatrix,
       renderer.coordinateSystem,
     );
-    shadowMatrix.multiplyMatrices(shadowCamera.projectionMatrix, shadowCamera.matrixWorldInverse);
-    applyShadowClipAdjust(shadowMatrix, renderer);
+    workingShadowMatrix.multiplyMatrices(shadowCamera.projectionMatrix, shadowCamera.matrixWorldInverse);
+    applyShadowClipAdjust(workingShadowMatrix, renderer);
 
     const farExtent = Math.max(Number(shadow.toonLabFarExtent) || 110, 40);
     if (camera?.getWorldDirection) {
@@ -619,12 +695,12 @@ export function createEnvironmentSunShadowPass({
     farShadowCamera.coordinateSystem = renderer.coordinateSystem;
     farShadowCamera.updateProjectionMatrix();
     farShadowCamera.updateMatrixWorld(true);
-    farCoverageMatrix.multiplyMatrices(
+    workingFarCoverageMatrix.multiplyMatrices(
       farShadowCamera.projectionMatrix,
       farShadowCamera.matrixWorldInverse,
     );
-    farCoverageFrustum.setFromProjectionMatrix(
-      farCoverageMatrix,
+    workingFarCoverageFrustum.setFromProjectionMatrix(
+      workingFarCoverageMatrix,
       renderer.coordinateSystem,
     );
     farShadowMatrix.multiplyMatrices(
@@ -641,10 +717,14 @@ export function createEnvironmentSunShadowPass({
     // coverage getters never credit meshes inserted after the pass.
     const passCasterSnapshots = [];
     const passReceiverSnapshots = [];
+    const passDrawnCasters = [];
     materialRestores.length = 0;
     visibilityRestores.length = 0;
 
     let previousTarget = null;
+    let previousCubeFace = 0;
+    let previousMipLevel = 0;
+    let hasSubresourceGetters = false;
     let previousBackground = null;
     let previousClearColor = null;
     let previousClearAlpha = 1;
@@ -653,12 +733,17 @@ export function createEnvironmentSunShadowPass({
     let casterCount = 0;
     let skippedNonCasterCount = 0;
     let updatedFarCascade = false;
+    let farCastersDirty = false;
+    let matchedFarRelevantCount = 0;
 
     try {
       scene.traverse((obj) => {
         if (!obj.isMesh || !obj.visible) return;
-        if (obj.castShadow) snapshotMeshForCoverage(obj, passCasterSnapshots);
-        if (obj.receiveShadow) snapshotMeshForCoverage(obj, passReceiverSnapshots);
+        const sourceMaterials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        const hasVisibleMaterial = sourceMaterials.some((mat) => mat && mat.visible !== false);
+        if (obj.receiveShadow && hasVisibleMaterial) {
+          snapshotMeshForCoverage(obj, passReceiverSnapshots);
+        }
         if (!obj.castShadow || obj.userData?.isToonOutline || obj.userData?.isToonFurShell) {
           obj.visible = false;
           visibilityRestores.push(obj);
@@ -666,12 +751,35 @@ export function createEnvironmentSunShadowPass({
         }
         // three's WebGLShadowMap skips materials with visible === false; the
         // environment's window-opening materials rely on that so sunlight can
-        // stream through opened windows. Match it before the material swap.
-        const sourceMaterials = Array.isArray(obj.material) ? obj.material : [obj.material];
-        if (!sourceMaterials.some((mat) => mat && mat.visible !== false)) {
+        // stream through opened windows. Match it before snapshotting and
+        // before the material swap so hidden casters never get coverage credit.
+        if (!hasVisibleMaterial) {
           obj.visible = false;
           visibilityRestores.push(obj);
           return;
+        }
+        snapshotMeshForCoverage(obj, passCasterSnapshots);
+        if (useFarCascade) {
+          passDrawnCasters.push(obj);
+          if (dynamic && hasRenderedFar) {
+            const prevFarState = farDrawnCasters.get(obj);
+            if (prevFarState) {
+              if (prevFarState.farRelevant) matchedFarRelevantCount += 1;
+              if (!farCastersDirty) {
+                const currentFarRelevant = isObjectFarRelevant(
+                  obj,
+                  workingNearCoverageFrustum,
+                  workingFarCoverageFrustum,
+                );
+                if (
+                  (prevFarState.farRelevant || currentFarRelevant) &&
+                  hasCasterTransformChanged(obj, prevFarState)
+                ) {
+                  farCastersDirty = true;
+                }
+              }
+            }
+          }
         }
         if (obj.isSkinnedMesh) obj.skeleton?.update();
         const customDepthMaterial = obj.customDepthMaterial ?? null;
@@ -700,7 +808,20 @@ export function createEnvironmentSunShadowPass({
         obj.material = swap.swapped;
       });
 
+      if (useFarCascade && dynamic && hasRenderedFar && matchedFarRelevantCount !== drawnFarRelevantCount) {
+        farCastersDirty = true;
+      }
+
       previousTarget = renderer.getRenderTarget();
+      hasSubresourceGetters =
+        typeof renderer.getActiveCubeFace === 'function' ||
+        typeof renderer.getActiveMipmapLevel === 'function';
+      if (typeof renderer.getActiveCubeFace === 'function') {
+        previousCubeFace = renderer.getActiveCubeFace();
+      }
+      if (typeof renderer.getActiveMipmapLevel === 'function') {
+        previousMipLevel = renderer.getActiveMipmapLevel();
+      }
       previousBackground = scene.background;
       previousClearColor = renderer.getClearColor(new THREE.Color());
       previousClearAlpha = renderer.getClearAlpha();
@@ -718,23 +839,26 @@ export function createEnvironmentSunShadowPass({
         renderer.clear();
         renderer.render(scene, cameraForPass);
       };
-      renderDepth(shadowTarget, shadowCamera);
-      if (useFarCascade && farShadowTarget) {
-        const updateFar = !environmentSunShadow.farReady.value ||
-          !farShadowMatrix.equals(lastFarRenderedMatrix);
+      renderDepth(nextShadowTarget, shadowCamera);
+      if (useFarCascade && nextFarShadowTarget) {
+        const updateFar =
+          createdFarShadowTarget ||
+          !hasRenderedFar ||
+          !environmentSunShadow.farReady.value ||
+          farSunShadowMapNode().value !== farShadowTarget?.texture ||
+          !farShadowMatrix.equals(lastFarRenderedMatrix) ||
+          (dynamic && farCastersDirty);
         if (updateFar) {
-          renderDepth(farShadowTarget, farShadowCamera);
-          lastFarRenderedMatrix.copy(farShadowMatrix);
-          farRenderedCoverageFrustum.copy(farCoverageFrustum);
-          environmentSunShadow.farMatrix.value.copy(farShadowMatrix);
-          environmentSunShadow.farMapSize.value = farMapSize;
-          farSunShadowMapNode().value = farShadowTarget.texture;
-          environmentSunShadow.farReady.value = true;
+          renderDepth(nextFarShadowTarget, farShadowCamera);
           updatedFarCascade = true;
         }
       }
       casterCount = materialRestores.length;
       skippedNonCasterCount = visibilityRestores.length;
+    } catch (error) {
+      if (createdShadowTarget) nextShadowTarget.dispose();
+      if (createdFarShadowTarget) nextFarShadowTarget.dispose();
+      throw error;
     } finally {
       for (let i = materialRestores.length - 1; i >= 0; i -= 1) {
         const { material, mesh } = materialRestores[i];
@@ -749,18 +873,82 @@ export function createEnvironmentSunShadowPass({
         scene.background = previousBackground;
         renderer.shadowMap.enabled = previousShadowAutoUpdate;
         renderer.setClearColor(previousClearColor, previousClearAlpha);
-        renderer.setRenderTarget(previousTarget);
+        if (hasSubresourceGetters) {
+          renderer.setRenderTarget(previousTarget, previousCubeFace, previousMipLevel);
+        } else {
+          renderer.setRenderTarget(previousTarget);
+        }
       }
     }
 
-    lastRenderSignature = nextRenderSignature;
-    nearCasterSnapshots.splice(0, nearCasterSnapshots.length, ...passCasterSnapshots);
-    nearReceiverSnapshots.splice(0, nearReceiverSnapshots.length, ...passReceiverSnapshots);
-    if (updatedFarCascade) {
-      farCasterSnapshots.splice(0, farCasterSnapshots.length, ...passCasterSnapshots);
-      farReceiverSnapshots.splice(0, farReceiverSnapshots.length, ...passReceiverSnapshots);
+    const oldShadowTarget = createdShadowTarget ? shadowTarget : null;
+    shadowTarget = nextShadowTarget;
+    shadowMatrix.copy(workingShadowMatrix);
+    nearCoverageFrustum.copy(workingNearCoverageFrustum);
+
+    let oldFarShadowTarget = null;
+    if (useFarCascade) {
+      if (createdFarShadowTarget) {
+        oldFarShadowTarget = farShadowTarget;
+        farShadowTarget = nextFarShadowTarget;
+      }
+      if (updatedFarCascade) {
+        lastFarRenderedMatrix.copy(farShadowMatrix);
+        farRenderedCoverageFrustum.copy(workingFarCoverageFrustum);
+        environmentSunShadow.farMatrix.value.copy(farShadowMatrix);
+        environmentSunShadow.farMapSize.value = farMapSize;
+        farSunShadowMapNode().value = farShadowTarget.texture;
+        environmentSunShadow.farReady.value = true;
+        activeFarOwner = passOwner;
+        hasRenderedFar = true;
+        farDrawnCasters = new WeakMap();
+        drawnFarRelevantCount = 0;
+        for (let i = 0; i < passDrawnCasters.length; i += 1) {
+          const caster = passDrawnCasters[i];
+          const farRelevant = isObjectFarRelevant(
+            caster,
+            nearCoverageFrustum,
+            farRenderedCoverageFrustum,
+          );
+          if (farRelevant) drawnFarRelevantCount += 1;
+          farDrawnCasters.set(caster, {
+            elements: Float64Array.from(caster.matrixWorld.elements),
+            farRelevant,
+            instanceCount: caster.isInstancedMesh ? caster.count : 0,
+            instanceVersion: caster.isInstancedMesh ? (caster.instanceMatrix?.version ?? 0) : 0,
+          });
+        }
+      }
+    } else {
+      if (farShadowTarget) {
+        if (farSunShadowMapNode().value === farShadowTarget.texture) {
+          farSunShadowMapNode().value = fallbackFarSunShadowTexture();
+        }
+        oldFarShadowTarget = farShadowTarget;
+        farShadowTarget = null;
+      } else if (activeFarOwner !== null) {
+        farSunShadowMapNode().value = fallbackFarSunShadowTexture();
+      }
+      farCasterSnapshots = [];
+      farDrawnCasters = new WeakMap();
+      drawnFarRelevantCount = 0;
+      hasRenderedFar = false;
+      environmentSunShadow.farReady.value = false;
+      activeFarOwner = null;
     }
-    lastPassUsedFarCascade = Boolean(useFarCascade && farShadowTarget && environmentSunShadow.farReady.value);
+
+    lastRenderSignature = nextRenderSignature;
+    nearCasterSnapshots = passCasterSnapshots;
+    receiverSnapshots = passReceiverSnapshots;
+    if (updatedFarCascade) {
+      farCasterSnapshots = passCasterSnapshots;
+    }
+    lastPassUsedFarCascade = Boolean(
+      useFarCascade &&
+      farShadowTarget &&
+      hasRenderedFar &&
+      environmentSunShadow.farReady.value,
+    );
     lastCasterCount = casterCount;
     lastSkippedNonCasterCount = skippedNonCasterCount;
     lastFailure = lastCasterCount > 0 ? null : 'no visible castShadow mesh was drawn into the map';
@@ -780,7 +968,12 @@ export function createEnvironmentSunShadowPass({
     );
     sunShadowMapNode().value = shadowTarget.texture;
     environmentSunShadow.ready.value = true;
+    activeNearOwner = passOwner;
     renderCount += 1;
+
+    oldShadowTarget?.dispose();
+    oldFarShadowTarget?.dispose();
+
     if (trackCoverage) {
       updateCasterCoverage();
       updateReceiverCoverage();
@@ -797,27 +990,48 @@ export function createEnvironmentSunShadowPass({
   // cutout material) changes the casters without changing the signature.
   function invalidate() {
     lastRenderSignature = '';
-    environmentSunShadow.farReady.value = false;
+    hasRenderedFar = false;
+    if (ownsFarPublication()) {
+      environmentSunShadow.farReady.value = false;
+    }
   }
 
   function dispose() {
+    if (disposed) return;
+    disposed = true;
+    const ownsNear = ownsNearPublication();
+    const ownsFar = ownsFarPublication();
     if (shadowTarget && sunShadowMapNode().value === shadowTarget.texture) {
       sunShadowMapNode().value = fallbackNearSunShadowTexture();
     }
     if (farShadowTarget && farSunShadowMapNode().value === farShadowTarget.texture) {
       farSunShadowMapNode().value = fallbackFarSunShadowTexture();
     }
+    if (ownsNear) {
+      environmentSunShadow.ready.value = false;
+      if (activeNearOwner === passOwner) activeNearOwner = null;
+    }
+    if (ownsFar) {
+      environmentSunShadow.farReady.value = false;
+      if (activeFarOwner === passOwner) activeFarOwner = null;
+    }
     shadowTarget?.dispose();
     shadowTarget = null;
     farShadowTarget?.dispose();
     farShadowTarget = null;
-    nearCasterSnapshots.length = 0;
-    nearReceiverSnapshots.length = 0;
-    farCasterSnapshots.length = 0;
-    farReceiverSnapshots.length = 0;
+    for (const depthMaterial of createdDepthMaterials) {
+      depthMaterial?.dispose?.();
+    }
+    createdDepthMaterials.clear();
+    nearCasterSnapshots = [];
+    receiverSnapshots = [];
+    farCasterSnapshots = [];
+    farDrawnCasters = new WeakMap();
+    drawnFarRelevantCount = 0;
+    hasRenderedFar = false;
     lastPassUsedFarCascade = false;
-    environmentSunShadow.ready.value = false;
-    environmentSunShadow.farReady.value = false;
+    lastCasterCount = 0;
+    lastFailure = 'pass has been disposed';
   }
 
   return {
@@ -836,7 +1050,9 @@ export function createEnvironmentSunShadowPass({
       return receiverCoverage;
     },
     get ready() {
-      return environmentSunShadow.ready.value === true;
+      return !disposed && environmentSunShadow.ready.value === true && (
+        activeNearOwner === passOwner || activeNearOwner === null
+      );
     },
     /**
      * Whether the pass is actually producing a usable shadow map, and why not
@@ -844,12 +1060,17 @@ export function createEnvironmentSunShadowPass({
      * rather than testing that the pass object exists (D19-041).
      */
     get health() {
-      const ready = environmentSunShadow.ready.value === true;
+      const ready = !disposed && environmentSunShadow.ready.value === true && (
+        activeNearOwner === passOwner || activeNearOwner === null
+      );
+      const farReady = !disposed && environmentSunShadow.farReady.value === true && (
+        activeFarOwner === passOwner || activeFarOwner === null
+      );
       const ok = ready && renderCount > 0 && lastCasterCount > 0;
       return Object.freeze({
         backend: isNodeBackend ? 'node' : 'classic-webgl-unused',
         casterCount: lastCasterCount,
-        farReady: environmentSunShadow.farReady.value === true,
+        farReady,
         hiddenNonCasterCount: lastSkippedNonCasterCount,
         ok,
         ready,

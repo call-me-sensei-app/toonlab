@@ -2002,27 +2002,43 @@ await checkAsync('shadow pass Round-4 audit regressions (Findings 1, 5, 6, 7, 8,
     pass.dispose();
   }
 
-  // Finding 7 (P2): Changing morphTargetInfluences on a far-only caster with
-  // fixed world matrix, camera, and sun must trigger a dynamic far redraw.
+  // Finding 7 (P2) + Final Polish Finding 12 (P3): Changing morphTargetInfluences
+  // on a far-only caster with displaced morph target vertices and fixed world
+  // matrix, camera, and sun must trigger a dynamic far redraw with the new pose.
   {
     const s = new THREE.Scene();
     const { cam } = makeSunAndCamera(s);
     const morphGeo = new THREE.BoxGeometry(1, 1, 1);
-    morphGeo.morphAttributes.position = [morphGeo.attributes.position.clone()];
+    const displacedPos = morphGeo.attributes.position.clone();
+    for (let i = 0; i < displacedPos.count; i += 1) {
+      displacedPos.setX(i, displacedPos.getX(i) * 2);
+    }
+    morphGeo.morphAttributes.position = [displacedPos];
     const morphMesh = new THREE.Mesh(morphGeo, new THREE.MeshStandardMaterial());
     morphMesh.position.set(22, 0, 0);
     morphMesh.castShadow = true;
     morphMesh.morphTargetInfluences = [0];
     s.add(morphMesh);
 
+    // Sanity-check that the morph target genuinely moves vertex 0 between poses.
+    const probePos = new THREE.Vector3();
+    const baseVertexX = morphMesh.getVertexPosition(0, probePos).x;
+    morphMesh.morphTargetInfluences[0] = 1;
+    const morphedVertexX = morphMesh.getVertexPosition(0, probePos).x;
+    morphMesh.morphTargetInfluences[0] = 0;
+    assert.notEqual(morphedVertexX, baseVertexX,
+      'morph regression fixture must displace vertex positions between weights 0 and 1');
+
     let currentTarget = null;
     const farDrawMorphWeights = [];
+    const farDrawVertexX = [];
     const r = makeStubRenderer({
       getRenderTarget: () => currentTarget,
       setRenderTarget: (t) => { currentTarget = t; },
       render: () => {
         if (currentTarget?.texture?.name === 'EnvironmentSunShadow.FarDepth') {
           farDrawMorphWeights.push(morphMesh.morphTargetInfluences[0]);
+          farDrawVertexX.push(morphMesh.getVertexPosition(0, new THREE.Vector3()).x);
         }
       },
     });
@@ -2030,26 +2046,33 @@ await checkAsync('shadow pass Round-4 audit regressions (Findings 1, 5, 6, 7, 8,
     pass.update({ camera: cam, dynamic: true }); // warmup
     pass.update({ camera: cam, dynamic: true }); // initial draw with weight 0
     assert.deepEqual(farDrawMorphWeights, [0]);
+    assert.deepEqual(farDrawVertexX, [baseVertexX]);
 
     // Unchanged frame reuses the far map.
     pass.update({ camera: cam, dynamic: true });
     assert.deepEqual(farDrawMorphWeights, [0]);
+    assert.deepEqual(farDrawVertexX, [baseVertexX]);
 
     // Changing morph influence from 0 to 1 invalidates the far map.
     morphMesh.morphTargetInfluences[0] = 1;
     pass.update({ camera: cam, dynamic: true });
     assert.deepEqual(farDrawMorphWeights, [0, 1],
       'morph target silhouette change must trigger a dynamic far draw');
+    assert.deepEqual(farDrawVertexX, [baseVertexX, morphedVertexX],
+      'dynamic far draw must observe displaced morphed vertex positions');
 
     // Unchanged frames at weight 1 reuse the far map.
     pass.update({ camera: cam, dynamic: true });
     assert.deepEqual(farDrawMorphWeights, [0, 1],
       'unchanged morph frames must reuse the far map');
+    assert.deepEqual(farDrawVertexX, [baseVertexX, morphedVertexX]);
     pass.dispose();
   }
 
-  // Finding 8 (P2): A non-casting parent mesh must NOT hide its casting child
-  // during shadow traversal, while the parent's own geometry is skipped.
+  // Finding 8 (P2) + Final Polish Finding 3 (P2): A non-casting parent mesh
+  // must NOT hide its casting child during shadow traversal, while the parent's
+  // own geometry AND non-mesh renderables (sprites, lines, points — even under
+  // a non-casting parent mesh) are excluded from both near and far render lists.
   {
     const s = new THREE.Scene();
     const { cam } = makeSunAndCamera(s);
@@ -2058,48 +2081,112 @@ await checkAsync('shadow pass Round-4 audit regressions (Findings 1, 5, 6, 7, 8,
     const parentMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), parentMat);
     parentMesh.castShadow = false;
     parentMesh.receiveShadow = true;
+    parentMesh.frustumCulled = false;
     parentMesh.userData.toonlab = { domain: 'props', targetId: 'nonCastingParent' };
 
     const childMat = new THREE.MeshStandardMaterial();
     const childMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), childMat);
     childMesh.castShadow = true;
     childMesh.receiveShadow = true;
+    childMesh.frustumCulled = false;
     childMesh.userData.toonlab = { domain: 'props', targetId: 'castingChild' };
     parentMesh.add(childMesh);
+
+    const spriteMat = new THREE.SpriteMaterial({ color: 0x000000 });
+    const childSprite = new THREE.Sprite(spriteMat);
+    childSprite.castShadow = false;
+    childSprite.frustumCulled = false;
+    parentMesh.add(childSprite);
+
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x000000 });
+    const childLine = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(1, 1, 1)]),
+      lineMat,
+    );
+    childLine.castShadow = false;
+    childLine.frustumCulled = false;
+    parentMesh.add(childLine);
+
+    const pointsMat = new THREE.PointsMaterial({ color: 0x000000 });
+    const childPoints = new THREE.Points(
+      new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0)]),
+      pointsMat,
+    );
+    childPoints.castShadow = false;
+    childPoints.frustumCulled = false;
+    parentMesh.add(childPoints);
+
+    // Non-mesh sprite parent that itself contains a casting grandchild mesh:
+    // the sprite must be suppressed while its casting grandchild still draws.
+    const parentSpriteMat = new THREE.SpriteMaterial({ color: 0x000000 });
+    const parentSprite = new THREE.Sprite(parentSpriteMat);
+    parentSprite.castShadow = false;
+    parentSprite.frustumCulled = false;
+    const grandChildMat = new THREE.MeshStandardMaterial();
+    const grandChildMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), grandChildMat);
+    grandChildMesh.castShadow = true;
+    grandChildMesh.frustumCulled = false;
+    grandChildMesh.userData.toonlab = { domain: 'props', targetId: 'castingGrandChild' };
+    parentSprite.add(grandChildMesh);
+    parentMesh.add(parentSprite);
     s.add(parentMesh);
 
     const hiddenGroup = new THREE.Group();
     hiddenGroup.visible = false;
     const hiddenDescendant = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
     hiddenDescendant.castShadow = true;
+    hiddenDescendant.frustumCulled = false;
     hiddenDescendant.userData.toonlab = { domain: 'props', targetId: 'hiddenAncestorChild' };
     hiddenGroup.add(hiddenDescendant);
     s.add(hiddenGroup);
 
-    const drawnNearIds = [];
+    const projectedByPass = { far: [], near: [] };
     let currentTarget = null;
     const r = makeStubRenderer({
       getRenderTarget: () => currentTarget,
       setRenderTarget: (t) => { currentTarget = t; },
       render: (renderScene, renderCam) => {
-        if (currentTarget?.texture?.name !== 'EnvironmentSunShadow.Depth') return;
-        renderScene.traverseVisible((obj) => {
-          if (!obj.isMesh) return;
-          if (!obj.layers.test(renderCam.layers)) return;
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          if (!mats.some((m) => m && m.visible !== false)) return;
-          const id = obj.userData?.toonlab?.targetId;
-          if (id) drawnNearIds.push(id);
-        });
+        const targetName = currentTarget?.texture?.name;
+        const bucket = targetName === 'EnvironmentSunShadow.Depth'
+          ? projectedByPass.near
+          : targetName === 'EnvironmentSunShadow.FarDepth'
+            ? projectedByPass.far
+            : null;
+        if (!bucket) return;
+        const mockRenderList = {
+          push: (object, _geometry, material) => bucket.push({ material, object }),
+          pushLight: () => {},
+        };
+        const projector = {
+          _projectObject: WebGPURenderer.prototype._projectObject,
+          backend: {},
+          sortObjects: false,
+        };
+        projector._projectObject(renderScene, renderCam, 0, mockRenderList, null);
       },
     });
     const pass = createEnvironmentSunShadowPass({ renderer: r, scene: s });
     pass.update({ camera: cam, dynamic: true }); // warmup
     pass.update({ camera: cam, dynamic: true }); // draw
 
-    assert.deepEqual(drawnNearIds, ['castingChild'],
-      'casting child under non-casting parent must be drawn while parent geometry is skipped');
-    assert.deepEqual(pass.casterCoverage.nearTargetIds, ['castingChild'],
+    for (const [label, list] of [['near', projectedByPass.near], ['far', projectedByPass.far]]) {
+      assert.deepEqual(
+        list.map((entry) => entry.object),
+        [childMesh, grandChildMesh],
+        `${label} shadow render list must contain only casting meshes (no parent mesh, sprite, line, or points)`,
+      );
+      assert.equal(
+        list.some((entry) => entry.object.isSprite || entry.object.isLine || entry.object.isPoints),
+        false,
+        `${label} shadow render list must never submit non-mesh renderables`,
+      );
+      assert.equal(
+        list.every((entry) => entry.material !== childMat && entry.material !== grandChildMat),
+        true,
+        `${label} shadow render list must submit swapped depth materials`,
+      );
+    }
+    assert.deepEqual(pass.casterCoverage.nearTargetIds, ['castingChild', 'castingGrandChild'],
       'caster coverage must agree with drawn shadow meshes');
     assert.equal(pass.casterCoverage.eligibleTargetIds.includes('hiddenAncestorChild'), false,
       'child inside an invisible ancestor group must not receive caster credit');
@@ -2107,6 +2194,16 @@ await checkAsync('shadow pass Round-4 audit regressions (Findings 1, 5, 6, 7, 8,
     assert.equal(parentMesh.material, parentMat, 'parent material must be restored');
     assert.equal(parentMesh.layers.mask, 1, 'parent layers mask must be restored');
     assert.equal(childMesh.material, childMat, 'child material must be restored');
+    assert.equal(childSprite.visible, true, 'child sprite visibility must be restored');
+    assert.equal(childSprite.material, spriteMat, 'child sprite material must be restored');
+    assert.equal(childLine.visible, true, 'child line visibility must be restored');
+    assert.equal(childLine.material, lineMat, 'child line material must be restored');
+    assert.equal(childPoints.visible, true, 'child points visibility must be restored');
+    assert.equal(childPoints.material, pointsMat, 'child points material must be restored');
+    assert.equal(parentSprite.visible, true, 'parent sprite visibility must be restored');
+    assert.equal(parentSprite.material, parentSpriteMat, 'parent sprite material must be restored');
+    assert.equal(parentSprite.layers.mask, 1, 'parent sprite layers mask must be restored');
+    assert.equal(grandChildMesh.material, grandChildMat, 'grandchild material must be restored');
     pass.dispose();
   }
 

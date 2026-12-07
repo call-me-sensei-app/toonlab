@@ -182,35 +182,40 @@ const webgpuNonAaPipeline = createPostProcessingPipeline({
 });
 assert.equal(webgpuNonAaPipeline.target.samples, 0,
   'WebGPURenderer samples=0 must produce 0-sample post color target');
-//    b) Fallback textures for tDepth / tBloom / tLut / tCharacterMask / tDiffuse
-//       must have distinct UUIDs so Three.js TSL never aliases bindings on live retuning,
-//       and tDepth fallback must be FloatType + NearestFilter to match SceneDepthColor.
+//    b) Fallback textures for tDepth / tBloom / tLut / tCharacterMask /
+//       tCharacterMaskFloat / tDiffuse must have distinct UUIDs so Three.js
+//       TSL never aliases bindings on live retuning, and tDepth /
+//       tCharacterMaskFloat fallbacks must be FloatType + NearestFilter.
 const cu = webgpuNonAaPipeline.compositeMaterial.uniforms;
 const uuids = new Set([
   cu.tDiffuse.value.uuid,
   cu.tDepth.value.uuid,
   cu.tBloom.value.uuid,
   cu.tCharacterMask.value.uuid,
+  cu.tCharacterMaskFloat.value.uuid,
   cu.tLut.value.uuid,
 ]);
-assert.equal(uuids.size, 5, 'all five composite sampler slots must have unique initial texture UUIDs');
+assert.equal(uuids.size, 6, 'all six composite sampler slots must have unique initial texture UUIDs');
 assert.equal(cu.tDepth.value.type, THREE.FloatType, 'fallback tDepth must be FloatType');
 assert.equal(cu.tDepth.value.minFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
 assert.equal(cu.tDepth.value.magFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
-//    b2) Linear-filtered fallback textures (Finding 4) so live-enabling pyramid
-//        bloom emits textureSampleLevel identical to starting with bloom active.
-//        tCharacterMask uses FloatType + NearestFilter (unfilterable-float) so
-//        live setCharacterMask() accepts UnsignedByte, HalfFloat, and Float32
-//        masks without a WebGPU bind-group layout mismatch.
-for (const slot of ['tBloom', 'tDiffuse', 'tLut']) {
+//    b2) Linear-filtered UnsignedByte fallback textures so live-enabling
+//        pyramid bloom or ToonCharacterMask emits textureSampleLevel with
+//        linear filtering identical to starting with them active, while
+//        tCharacterMaskFloat stays FloatType + NearestFilter (`unfilterable-float`)
+//        so live Float32 render-target masks never break compiled `float` slots.
+for (const slot of ['tBloom', 'tCharacterMask', 'tDiffuse', 'tLut']) {
   assert.equal(cu[slot].value.minFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
   assert.equal(cu[slot].value.magFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
   assert.equal(cu[slot].value.generateMipmaps, false, `fallback ${slot} must disable mipmaps`);
 }
-assert.equal(cu.tCharacterMask.value.type, THREE.FloatType, 'fallback tCharacterMask must be FloatType');
-assert.equal(cu.tCharacterMask.value.minFilter, THREE.NearestFilter, 'fallback tCharacterMask must use NearestFilter');
-assert.equal(cu.tCharacterMask.value.magFilter, THREE.NearestFilter, 'fallback tCharacterMask must use NearestFilter');
-assert.equal(cu.tCharacterMask.value.generateMipmaps, false, 'fallback tCharacterMask must disable mipmaps');
+for (const slot of ['tBloom', 'tCharacterMask', 'tLut']) {
+  assert.equal(cu[slot].value.type, THREE.UnsignedByteType, `fallback ${slot} must be UnsignedByteType`);
+}
+assert.equal(cu.tCharacterMaskFloat.value.type, THREE.FloatType, 'fallback tCharacterMaskFloat must be FloatType');
+assert.equal(cu.tCharacterMaskFloat.value.minFilter, THREE.NearestFilter, 'fallback tCharacterMaskFloat must use NearestFilter');
+assert.equal(cu.tCharacterMaskFloat.value.magFilter, THREE.NearestFilter, 'fallback tCharacterMaskFloat must use NearestFilter');
+assert.equal(cu.tCharacterMaskFloat.value.generateMipmaps, false, 'fallback tCharacterMaskFloat must disable mipmaps');
 {
   const prevGPUShaderStage = globalThis.GPUShaderStage;
   globalThis.GPUShaderStage = globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
@@ -689,39 +694,25 @@ floatPipeline.dispose();
       gpuLutRt.dispose();
     }
 
-    // Round 4 Finding 4: Live setCharacterMask() with a Float32 render-target
-    // texture after compiling bloom with its default mask must remain layout-compatible
-    // on native WebGPU without float32-filterable (both single-pass composite and
-    // pyramid bloom prefilter).
+    // Round 4 Finding 4 + Final Polish Findings 1 & 2:
+    //  - Default mask slot (`tCharacterMask`) stays filterable UnsignedByte + LinearFilter
+    //    so warm-enabling a linear byte mask preserves `textureSampleLevel` linear edge
+    //    filtering in both composite and pyramid bloom prefilter (Finding 2).
+    //  - Clearing a byte mask set before first compile (`setCharacterMask(null)`) restores
+    //    the compatible UnsignedByte fallback instead of FloatType (Finding 1).
+    //  - Live or cold Float32 render-target masks route to `tCharacterMaskFloat`
+    //    (`unfilterable-float`) without breaking compiled `float` bindings (R4 Finding 4).
     {
-      const maskPipeline = createPostProcessingPipeline({
-        camera: new THREE.PerspectiveCamera(),
-        height: 128,
-        pixelRatio: 1,
-        renderer: noF32Renderer,
-        scene: new THREE.Scene(),
-        settings: {
-          features: { bloom: true, enabled: true },
-          parameters: { bloomStrength: 0.35 },
-        },
-        width: 128,
-      });
-      const compiledMaskComposite = compileComposite(noF32Renderer, maskPipeline.compositeMaterial);
-      const maskSlot = compiledMaskComposite.sampled.find(
-        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMask.characterMask',
-      );
-      assert.ok(maskSlot, 'composite must bind default character mask slot');
-      assert.equal(maskSlot.sampleType, 'unfilterable-float',
-        'default character mask slot must compile with unfilterable-float layout when float32-filterable is absent');
-
-      const prefilterMat = createBloomPrefilterNodeMaterial();
-      const compiledPrefilter = compileComposite(noF32Renderer, prefilterMat);
-      const prefilterMaskSlot = compiledPrefilter.sampled.find(
-        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMask.prefilterCharacterMask',
-      );
-      assert.ok(prefilterMaskSlot, 'bloom prefilter must bind default character mask slot');
-      assert.equal(prefilterMaskSlot.sampleType, 'unfilterable-float',
-        'bloom prefilter character mask slot must compile with unfilterable-float layout');
+      const assertAllBindingsCompatible = (sampled, f32Filterable, label) => {
+        for (const s of sampled) {
+          s.binding.update();
+          assert.equal(
+            layoutCompatible(s.sampleType, s.binding.texture.type, f32Filterable),
+            true,
+            `${label}: slot ${s.binding.texture.name} (${s.sampleType}) must stay compatible with type=${s.binding.texture.type}`,
+          );
+        }
+      };
 
       const float32MaskRt = new THREE.WebGLRenderTarget(128, 128, {
         depthBuffer: false,
@@ -729,35 +720,223 @@ floatPipeline.dispose();
         type: THREE.FloatType,
       });
       float32MaskRt.texture.name = 'CustomFloat32CharacterMask';
-      maskPipeline.setCharacterMask(float32MaskRt.texture);
-      maskSlot.binding.update();
-      assert.equal(maskSlot.binding.texture, float32MaskRt.texture);
-      assert.equal(
-        layoutCompatible(maskSlot.sampleType, maskSlot.binding.texture.type, false),
-        true,
-        'existing bloom composite binding must accept a live Float32 character mask',
-      );
-      prefilterMat.uniforms.tCharacterMask.value = float32MaskRt.texture;
-      prefilterMaskSlot.binding.update();
-      assert.equal(prefilterMaskSlot.binding.texture, float32MaskRt.texture);
-      assert.equal(
-        layoutCompatible(prefilterMaskSlot.sampleType, prefilterMaskSlot.binding.texture.type, false),
-        true,
-        'existing bloom prefilter binding must accept a live Float32 character mask',
-      );
 
-      // Switching live to a standard UnsignedByte character mask stays compatible too.
       const byteMaskRt = new THREE.WebGLRenderTarget(128, 128, {
         depthBuffer: false,
         stencilBuffer: false,
+        magFilter: THREE.LinearFilter,
+        minFilter: THREE.LinearFilter,
         type: THREE.UnsignedByteType,
       });
+      byteMaskRt.texture.generateMipmaps = false;
       byteMaskRt.texture.name = 'ToonCharacterMask';
+
+      const createCaptureRenderer = () => {
+        let rt = null;
+        let capturedPrefilter = null;
+        const r = createMockWebGPU(false);
+        r.getRenderTarget = () => rt;
+        r.setRenderTarget = (next) => { rt = next; };
+        r.clear = () => {};
+        r.render = (renderScene) => {
+          const mesh = renderScene.children?.[0];
+          if (mesh?.material?.name === 'PostProcessing.BloomPrefilterNode') {
+            capturedPrefilter = mesh.material;
+          }
+        };
+        return { getPrefilter: () => capturedPrefilter, renderer: r };
+      };
+
+      // (a) Warmup with default mask -> live Float32 RT mask -> live linear byte mask -> null
+      const warmCapture = createCaptureRenderer();
+      const maskPipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: warmCapture.renderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { bloom: true, enabled: true },
+          parameters: { bloomMode: 'pyramid', bloomStrength: 0.35 },
+        },
+        width: 128,
+      });
+      maskPipeline.render(0.016);
+      const warmPrefilterMat = warmCapture.getPrefilter();
+      assert.ok(warmPrefilterMat, 'pyramid bloom render must expose the real prefilter material');
+
+      const compiledMaskComposite = compileComposite(warmCapture.renderer, maskPipeline.compositeMaterial);
+      const compositeFilterSlot = compiledMaskComposite.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.Fallback.characterMask',
+      );
+      const compositeFloatSlot = compiledMaskComposite.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMaskFloat.characterMaskFloat',
+      );
+      assert.ok(compositeFilterSlot, 'composite must bind filterable default character mask slot');
+      assert.ok(compositeFloatSlot, 'composite must bind unfilterable float character mask slot');
+      assert.equal(compositeFilterSlot.sampleType, 'float',
+        'composite default tCharacterMask must compile with filterable float layout');
+      assert.equal(compositeFloatSlot.sampleType, 'unfilterable-float',
+        'composite tCharacterMaskFloat must compile with unfilterable-float layout');
+      assert.ok(
+        compiledMaskComposite.fragmentShader.includes(
+          `textureSampleLevel( ${compositeFilterSlot.binding.name}, ${compositeFilterSlot.binding.name}_sampler`,
+        ),
+        'composite tCharacterMask must emit linear textureSampleLevel',
+      );
+
+      const compiledWarmPrefilter = compileComposite(warmCapture.renderer, warmPrefilterMat);
+      const prefilterFilterSlot = compiledWarmPrefilter.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.Fallback.prefilterCharacterMask',
+      );
+      const prefilterFloatSlot = compiledWarmPrefilter.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.FallbackCharacterMaskFloat.prefilterCharacterMaskFloat',
+      );
+      assert.ok(prefilterFilterSlot, 'prefilter must bind filterable default character mask slot');
+      assert.ok(prefilterFloatSlot, 'prefilter must bind unfilterable float character mask slot');
+      assert.equal(prefilterFilterSlot.sampleType, 'float');
+      assert.equal(prefilterFloatSlot.sampleType, 'unfilterable-float');
+      assert.ok(
+        compiledWarmPrefilter.fragmentShader.includes(
+          `textureSampleLevel( ${prefilterFilterSlot.binding.name}, ${prefilterFilterSlot.binding.name}_sampler`,
+        ),
+        'warm prefilter tCharacterMask must emit linear textureSampleLevel (Finding 2)',
+      );
+      assert.equal(
+        compiledWarmPrefilter.fragmentShader.includes(`textureLoad( ${prefilterFilterSlot.binding.name},`),
+        false,
+        'warm prefilter tCharacterMask must not fall back to nearest textureLoad (Finding 2)',
+      );
+
+      // Enable Float32 RT mask live after warmup (R4 Finding 4)
+      maskPipeline.setCharacterMask(float32MaskRt.texture);
+      maskPipeline.render(0.016);
+      assert.equal(maskPipeline.compositeMaterial.uniforms.useCharacterMask.value, 1);
+      assert.equal(maskPipeline.compositeMaterial.uniforms.useCharacterMaskFloat.value, 1);
+      assert.equal(warmPrefilterMat.uniforms.useCharacterMask.value, 1);
+      assert.equal(warmPrefilterMat.uniforms.useCharacterMaskFloat.value, 1);
+      assertAllBindingsCompatible(compiledMaskComposite.sampled, false, 'warm composite + Float32 mask');
+      assertAllBindingsCompatible(compiledWarmPrefilter.sampled, false, 'warm prefilter + Float32 mask');
+      assert.equal(compositeFloatSlot.binding.texture, float32MaskRt.texture);
+      assert.equal(prefilterFloatSlot.binding.texture, float32MaskRt.texture);
+      assert.equal(compositeFilterSlot.binding.texture.type, THREE.UnsignedByteType);
+      assert.equal(prefilterFilterSlot.binding.texture.type, THREE.UnsignedByteType);
+
+      // Enable linear UnsignedByte mask live after warmup (Finding 2)
       maskPipeline.setCharacterMask(byteMaskRt.texture);
-      maskSlot.binding.update();
-      assert.equal(maskSlot.binding.texture, byteMaskRt.texture);
-      assert.equal(layoutCompatible(maskSlot.sampleType, maskSlot.binding.texture.type, false), true);
-      prefilterMat.dispose();
+      maskPipeline.render(0.016);
+      assert.equal(maskPipeline.compositeMaterial.uniforms.useCharacterMask.value, 1);
+      assert.equal(maskPipeline.compositeMaterial.uniforms.useCharacterMaskFloat.value, 0);
+      assert.equal(warmPrefilterMat.uniforms.useCharacterMask.value, 1);
+      assert.equal(warmPrefilterMat.uniforms.useCharacterMaskFloat.value, 0);
+      assertAllBindingsCompatible(compiledMaskComposite.sampled, false, 'warm composite + byte mask');
+      assertAllBindingsCompatible(compiledWarmPrefilter.sampled, false, 'warm prefilter + byte mask');
+      assert.equal(compositeFilterSlot.binding.texture, byteMaskRt.texture);
+      assert.equal(prefilterFilterSlot.binding.texture, byteMaskRt.texture);
+
+      // Compare warm-compiled prefilter lookup against a fresh cold compile with byteMaskRt bound
+      const coldByteCapture = createCaptureRenderer();
+      const coldBytePipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: coldByteCapture.renderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { bloom: true, enabled: true },
+          parameters: { bloomMode: 'pyramid', bloomStrength: 0.35 },
+        },
+        width: 128,
+      });
+      // (b) Final Polish Finding 1: Bind linear byte mask BEFORE first compile,
+      //     compile both composite and prefilter, then clear with setCharacterMask(null).
+      coldBytePipeline.setCharacterMask(byteMaskRt.texture);
+      coldBytePipeline.render(0.016);
+      const coldPrefilterMat = coldByteCapture.getPrefilter();
+      assert.ok(coldPrefilterMat);
+      const compiledColdComposite = compileComposite(coldByteCapture.renderer, coldBytePipeline.compositeMaterial);
+      const compiledColdPrefilter = compileComposite(coldByteCapture.renderer, coldPrefilterMat);
+      const coldCompositeMaskSlot = compiledColdComposite.sampled.find(
+        (s) => s.binding.texture === byteMaskRt.texture,
+      );
+      const coldPrefilterMaskSlot = compiledColdPrefilter.sampled.find(
+        (s) => s.binding.texture === byteMaskRt.texture,
+      );
+      assert.ok(coldCompositeMaskSlot, 'cold composite compile must bind ToonCharacterMask');
+      assert.ok(coldPrefilterMaskSlot, 'cold prefilter compile must bind ToonCharacterMask');
+      assert.equal(coldCompositeMaskSlot.sampleType, 'float');
+      assert.equal(coldPrefilterMaskSlot.sampleType, 'float');
+      assert.ok(
+        compiledColdPrefilter.fragmentShader.includes(
+          `textureSampleLevel( ${coldPrefilterMaskSlot.binding.name}, ${coldPrefilterMaskSlot.binding.name}_sampler`,
+        ),
+        'cold prefilter compile must emit textureSampleLevel matching warm compile',
+      );
+
+      // Clearing the byte mask after cold compile must stay compatible with the `float` slot (Finding 1)
+      coldBytePipeline.setCharacterMask(null);
+      coldBytePipeline.render(0.016);
+      assert.equal(coldBytePipeline.compositeMaterial.uniforms.useCharacterMask.value, 0);
+      assert.equal(coldBytePipeline.compositeMaterial.uniforms.useCharacterMaskFloat.value, 0);
+      assert.equal(coldPrefilterMat.uniforms.useCharacterMask.value, 0);
+      assert.equal(coldPrefilterMat.uniforms.useCharacterMaskFloat.value, 0);
+      assertAllBindingsCompatible(compiledColdComposite.sampled, false, 'cold byte composite after setCharacterMask(null)');
+      assertAllBindingsCompatible(compiledColdPrefilter.sampled, false, 'cold byte prefilter after setCharacterMask(null)');
+      assert.equal(coldCompositeMaskSlot.binding.texture.type, THREE.UnsignedByteType,
+        'clearing a byte mask must bind a filterable UnsignedByte fallback, never FloatType');
+      assert.equal(coldPrefilterMaskSlot.binding.texture.type, THREE.UnsignedByteType,
+        'clearing a byte mask on prefilter must bind a filterable UnsignedByte fallback');
+
+      // Also verify clearing warm pipeline with setCharacterMask(null) stays compatible
+      maskPipeline.setCharacterMask(null);
+      maskPipeline.render(0.016);
+      assertAllBindingsCompatible(compiledMaskComposite.sampled, false, 'warm composite after setCharacterMask(null)');
+      assertAllBindingsCompatible(compiledWarmPrefilter.sampled, false, 'warm prefilter after setCharacterMask(null)');
+
+      // (c) Cold Float32 RT mask before compile -> switch to linear byte mask -> clear null
+      const coldFloatCapture = createCaptureRenderer();
+      const coldFloatPipeline = createPostProcessingPipeline({
+        camera: new THREE.PerspectiveCamera(),
+        height: 128,
+        pixelRatio: 1,
+        renderer: coldFloatCapture.renderer,
+        scene: new THREE.Scene(),
+        settings: {
+          features: { bloom: true, enabled: true },
+          parameters: { bloomMode: 'pyramid', bloomStrength: 0.35 },
+        },
+        width: 128,
+      });
+      coldFloatPipeline.setCharacterMask(float32MaskRt.texture);
+      coldFloatPipeline.render(0.016);
+      const compiledColdFloatComposite = compileComposite(
+        coldFloatCapture.renderer,
+        coldFloatPipeline.compositeMaterial,
+      );
+      const coldFloatFilterSlot = compiledColdFloatComposite.sampled.find(
+        (s) => s.binding.texture.name === 'PostProcessing.Fallback.characterMask',
+      );
+      const coldFloatSlot = compiledColdFloatComposite.sampled.find(
+        (s) => s.binding.texture === float32MaskRt.texture,
+      );
+      assert.equal(coldFloatFilterSlot?.sampleType, 'float');
+      assert.equal(coldFloatSlot?.sampleType, 'unfilterable-float');
+      coldFloatPipeline.setCharacterMask(byteMaskRt.texture);
+      assertAllBindingsCompatible(compiledColdFloatComposite.sampled, false, 'cold Float32 -> byte mask');
+      assert.equal(coldFloatFilterSlot.binding.texture, byteMaskRt.texture);
+      coldFloatPipeline.setCharacterMask(null);
+      assertAllBindingsCompatible(compiledColdFloatComposite.sampled, false, 'cold Float32 -> null');
+
+      // Standalone createBloomPrefilterNodeMaterial exposes both distinct fallback slots.
+      const standalonePrefilter = createBloomPrefilterNodeMaterial();
+      assert.equal(standalonePrefilter.uniforms.tCharacterMask.value.type, THREE.UnsignedByteType);
+      assert.equal(standalonePrefilter.uniforms.tCharacterMask.value.minFilter, THREE.LinearFilter);
+      assert.equal(standalonePrefilter.uniforms.tCharacterMaskFloat.value.type, THREE.FloatType);
+      assert.equal(standalonePrefilter.uniforms.tCharacterMaskFloat.value.minFilter, THREE.NearestFilter);
+      standalonePrefilter.dispose();
+
+      coldFloatPipeline.dispose();
+      coldBytePipeline.dispose();
       maskPipeline.dispose();
       float32MaskRt.dispose();
       byteMaskRt.dispose();

@@ -824,7 +824,16 @@ export function createEnvironmentSunShadowPass({
 
     try {
       scene.traverseVisible((obj) => {
-        if (!obj.isMesh) return;
+        if (!obj.isMesh) {
+          // Non-mesh renderables (sprites, lines, points) do not swap to a
+          // depth-color material; suppress them during the shadow pass so their
+          // regular color materials never write into the depth attachment while
+          // keeping any casting descendants traversable.
+          if (obj.isSprite || obj.isLine || obj.isLineLoop || obj.isPoints) {
+            hideNonCasterForDepthPass(obj);
+          }
+          return;
+        }
         const sourceMaterials = Array.isArray(obj.material) ? obj.material : [obj.material];
         const hasVisibleMaterial = sourceMaterials.some((mat) => mat && mat.visible !== false);
         if (obj.receiveShadow && hasVisibleMaterial) {

@@ -6,7 +6,7 @@ import {
   createBloomPrefilterNodeMaterial,
   createBloomUpsampleNodeMaterial,
   createPostCompositeNodeMaterial,
-  fallbackPostCharacterMaskTexture,
+  fallbackPostCharacterMaskFloatTexture,
   fallbackPostDepthTexture,
   fallbackPostTexture,
 } from '../shaders-tsl/post-composite.js';
@@ -1149,6 +1149,28 @@ export function createPostProcessingPipeline({
   let convertedLutCache = null;
   let characterMaskTexture = null;
 
+  function usesUnfilterableFloatMaskSlot(texture) {
+    return Boolean(
+      texture &&
+      texture.type === THREE.FloatType &&
+      isNativeWebGPURenderer(renderer) &&
+      !supportsFloat32Filterable(renderer),
+    );
+  }
+
+  function applyCharacterMaskUniforms(material, filterableSlot, floatSlot) {
+    const hasMask = Boolean(characterMaskTexture);
+    const useFloatSlot = hasMask && usesUnfilterableFloatMaskSlot(characterMaskTexture);
+    material.uniforms.tCharacterMask.value = hasMask && !useFloatSlot
+      ? characterMaskTexture
+      : fallbackPostTexture(filterableSlot);
+    material.uniforms.tCharacterMaskFloat.value = useFloatSlot
+      ? characterMaskTexture
+      : fallbackPostCharacterMaskFloatTexture(floatSlot);
+    material.uniforms.useCharacterMask.value = hasMask ? 1.0 : 0.0;
+    material.uniforms.useCharacterMaskFloat.value = useFloatSlot ? 1.0 : 0.0;
+  }
+
   function disposeConvertedLut() {
     if (!convertedLutCache) return;
     convertedLutCache.texture.dispose();
@@ -1320,9 +1342,11 @@ export function createPostProcessingPipeline({
     bloomPrefilterMaterial.uniforms.bloomCharacterBoost.value = settings.parameters.bloomCharacterBoost;
     bloomPrefilterMaterial.uniforms.bloomCharacterSaturation.value = settings.parameters.bloomCharacterSaturation;
     bloomPrefilterMaterial.uniforms.bloomBackgroundSuppress.value = settings.parameters.bloomBackgroundSuppress;
-    bloomPrefilterMaterial.uniforms.tCharacterMask.value =
-      characterMaskTexture ?? fallbackPostCharacterMaskTexture('prefilterCharacterMask');
-    bloomPrefilterMaterial.uniforms.useCharacterMask.value = characterMaskTexture ? 1.0 : 0.0;
+    applyCharacterMaskUniforms(
+      bloomPrefilterMaterial,
+      'prefilterCharacterMask',
+      'prefilterCharacterMaskFloat',
+    );
     renderBloomPass(bloomPrefilterMaterial, bloomDownChain[0]);
 
     for (let i = 1; i < activeLevels; i++) {
@@ -1529,12 +1553,19 @@ export function createPostProcessingPipeline({
     setCharacterMask(texture) {
       if (disposed) return;
       characterMaskTexture = texture ?? null;
-      // See applyCompositeSettings' tLut comment: the node backends need a
-      // real bound texture at all times, never `null`; harmless on classic
-      // since tCharacterMask is only read behind the useCharacterMask guard.
-      compositeMaterial.uniforms.tCharacterMask.value =
-        characterMaskTexture ?? fallbackPostCharacterMaskTexture('characterMask');
-      compositeMaterial.uniforms.useCharacterMask.value = characterMaskTexture ? 1.0 : 0.0;
+      // Keep the filterable `tCharacterMask` slot on a filterable texture
+      // (UnsignedByte/HalfFloat or linear fallbackPostTexture) and route
+      // Float32 masks on native WebGPU without `float32-filterable` to the
+      // dedicated `tCharacterMaskFloat` (`unfilterable-float`) slot so neither
+      // clearing a byte mask nor enabling a Float32 mask live breaks WebGPU
+      // bind-group layout compatibility, while linear byte masks keep hardware
+      // linear edge filtering.
+      applyCharacterMaskUniforms(compositeMaterial, 'characterMask', 'characterMaskFloat');
+      applyCharacterMaskUniforms(
+        bloomPrefilterMaterial,
+        'prefilterCharacterMask',
+        'prefilterCharacterMaskFloat',
+      );
     },
     setSettings(nextSettingsInput = {}) {
       if (disposed) return;

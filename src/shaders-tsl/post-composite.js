@@ -129,9 +129,9 @@ export function fallbackPostDepthTexture() {
   return sharedFallbackDepthTexture;
 }
 
-const sharedFallbackCharacterMaskTextures = new Map();
-export function fallbackPostCharacterMaskTexture(slot = 'characterMask') {
-  let tex = sharedFallbackCharacterMaskTextures.get(slot);
+const sharedFallbackCharacterMaskFloatTextures = new Map();
+export function fallbackPostCharacterMaskFloatTexture(slot = 'characterMaskFloat') {
+  let tex = sharedFallbackCharacterMaskFloatTextures.get(slot);
   if (!tex) {
     tex = new THREE.DataTexture(
       new Float32Array([0, 0, 0, 1]),
@@ -140,16 +140,16 @@ export function fallbackPostCharacterMaskTexture(slot = 'characterMask') {
       THREE.RGBAFormat,
       THREE.FloatType,
     );
-    tex.name = `PostProcessing.FallbackCharacterMask.${slot}`;
-    // FloatType + NearestFilter keeps the warmup-compiled WebGPU bind-group
-    // layout at `unfilterable-float` when `float32-filterable` is unavailable,
-    // so live `setCharacterMask()` accepts UnsignedByte, HalfFloat, and Float32
-    // masks without a layout mismatch (and remains texture-complete on WebGL2).
+    tex.name = `PostProcessing.FallbackCharacterMaskFloat.${slot}`;
+    // Dedicated FloatType + NearestFilter fallback for the unfilterable-float
+    // character-mask slot so Float32 render-target masks can be bound live on
+    // native WebGPU without `float32-filterable` while keeping `tCharacterMask`
+    // on a filterable linear UnsignedByte binding.
     tex.minFilter = THREE.NearestFilter;
     tex.magFilter = THREE.NearestFilter;
     tex.generateMipmaps = false;
     tex.needsUpdate = true;
-    sharedFallbackCharacterMaskTextures.set(slot, tex);
+    sharedFallbackCharacterMaskFloatTextures.set(slot, tex);
   }
   return tex;
 }
@@ -198,9 +198,11 @@ export function createBloomPrefilterNodeMaterial() {
     bloomCharacterBoost: uniform(1),
     bloomCharacterSaturation: uniform(1),
     bloomThreshold: uniform(0.9),
-    tCharacterMask: texture(fallbackPostCharacterMaskTexture('prefilterCharacterMask')),
+    tCharacterMask: texture(fallbackPostTexture('prefilterCharacterMask')),
+    tCharacterMaskFloat: texture(fallbackPostCharacterMaskFloatTexture('prefilterCharacterMaskFloat')),
     tInput: texture(fallbackPostTexture('prefilterInput')),
     useCharacterMask: uniform(0),
+    useCharacterMaskFloat: uniform(0),
   };
 
   const material = createBloomPassMaterialBase('PostProcessing.BloomPrefilterNode');
@@ -213,7 +215,12 @@ export function createBloomPrefilterNodeMaterial() {
     const brightness = luma(color);
     const bright = smoothstep(u.bloomThreshold, 1.0, brightness);
     const excess = max(color.sub(u.bloomThreshold), vec3(0.0));
-    const mask = u.tCharacterMask.sample(sampleUv).level(0).r;
+    const mask = float(0.0).toVar();
+    If(u.useCharacterMaskFloat.greaterThan(0.5), () => {
+      mask.assign(u.tCharacterMaskFloat.sample(sampleUv).level(0).r);
+    }).Else(() => {
+      mask.assign(u.tCharacterMask.sample(sampleUv).level(0).r);
+    });
     // mix()-based equivalent of `if (useCharacterMask > 0.5) { ... }`: safe
     // because useCharacterMask is always exactly 0.0 or 1.0 (never
     // fractional), and tCharacterMask always has a valid fallback bound, so
@@ -298,8 +305,10 @@ export function createPostCompositeNodeMaterial() {
     bloomThreshold: uniform(0.84),
     tBloom: texture(fallbackPostTexture('bloom')),
     useBloomTexture: uniform(0.0),
-    tCharacterMask: texture(fallbackPostCharacterMaskTexture('characterMask')),
+    tCharacterMask: texture(fallbackPostTexture('characterMask')),
+    tCharacterMaskFloat: texture(fallbackPostCharacterMaskFloatTexture('characterMaskFloat')),
     useCharacterMask: uniform(0.0),
+    useCharacterMaskFloat: uniform(0.0),
     useMotionBlur: uniform(0.0),
     motionBlurStrength: uniform(0.0),
     motionBlurInverseViewProjection: uniform(new THREE.Matrix4()),
@@ -451,7 +460,13 @@ export function createPostCompositeNodeMaterial() {
     const color = sampleSceneColor(sampleUv);
     const bright = smoothstep(u.bloomThreshold, 1.0, luma(color));
     const excess = max(color.sub(u.bloomThreshold), vec3(0.0));
-    const mask = u.tCharacterMask.sample(rtUv(sampleUv)).level(0).r;
+    const maskUv = rtUv(sampleUv);
+    const mask = float(0.0).toVar();
+    If(u.useCharacterMaskFloat.greaterThan(0.5), () => {
+      mask.assign(u.tCharacterMaskFloat.sample(maskUv).level(0).r);
+    }).Else(() => {
+      mask.assign(u.tCharacterMask.sample(maskUv).level(0).r);
+    });
     const maskWeight = mix(1.0, mix(u.bloomBackgroundSuppress, u.bloomCharacterBoost, mask), u.useCharacterMask);
     return saturateCharacterBloom(excess, mask.mul(u.useCharacterMask), u.bloomCharacterSaturation).mul(bright).mul(maskWeight);
   });

@@ -97,6 +97,13 @@ export function fallbackPostTexture(slot = 'default') {
   if (!tex) {
     tex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
     tex.name = `PostProcessing.Fallback.${slot}`;
+    // Match the linear filtering of the real color/bloom/LUT render targets so
+    // enabling pyramid bloom or LUT live after initial compile emits
+    // textureSampleLevel with linear interpolation instead of nearest texel
+    // loads (DataTexture defaults to NearestFilter).
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
     tex.needsUpdate = true;
     sharedFallbackTextures.set(slot, tex);
   }

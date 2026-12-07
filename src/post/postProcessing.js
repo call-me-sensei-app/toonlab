@@ -833,19 +833,48 @@ export function isPostProcessingEnabled(settingsInput = {}) {
   );
 }
 
+function isNativeWebGPURenderer(renderer) {
+  return Boolean(
+    renderer?.backend?.isWebGPUBackend === true ||
+    (renderer?.isWebGPURenderer === true && renderer.backend?.isWebGLBackend !== true),
+  );
+}
+
+function resolveEffectivePostSamples(renderer, requestedSamples) {
+  const clamped = Math.max(0, Math.min(4, Math.trunc(Number(requestedSamples)) || 0));
+  if (clamped <= 0) return 0;
+  if (isNativeWebGPURenderer(renderer)) {
+    // WebGPU only supports 1 or 4 MSAA samples (`WebGPUUtils.getSampleCount`:
+    // `sampleCount >= 4 ? 4 : 1`), so requesting 2 resolves to single-sample.
+    const gpuSamples = typeof renderer?.backend?.utils?.getSampleCount === 'function'
+      ? renderer.backend.utils.getSampleCount(clamped)
+      : (clamped >= 4 ? 4 : 1);
+    return gpuSamples > 1 ? gpuSamples : 0;
+  }
+  return clamped;
+}
+
 function resolvePostSamples(renderer, samplesOption) {
   if (samplesOption !== undefined && samplesOption !== null) {
     const parsed = Math.trunc(Number(samplesOption));
-    if (Number.isFinite(parsed)) return Math.max(0, Math.min(4, parsed));
+    if (Number.isFinite(parsed)) {
+      return resolveEffectivePostSamples(renderer, parsed);
+    }
   }
   // WebGPURenderer (including forceWebGL: true) exposes `samples` (0 when
   // antialias: false, 4 when antialias: true) instead of getContextAttributes.
   if (typeof renderer?.samples === 'number' && Number.isFinite(renderer.samples)) {
-    return Math.max(0, Math.min(4, Math.trunc(renderer.samples)));
+    return resolveEffectivePostSamples(renderer, renderer.samples);
   }
   const rendererAntialias = renderer?.getContextAttributes?.()?.antialias
     ?? renderer?._parameters?.antialias;
-  return rendererAntialias === false ? 0 : 4;
+  return resolveEffectivePostSamples(renderer, rendererAntialias === false ? 0 : 4);
+}
+
+function bytesPerPixelForTargetType(textureType) {
+  if (textureType === THREE.UnsignedByteType) return 4;
+  if (textureType === THREE.FloatType) return 16;
+  return 8;
 }
 
 function targetPixelDimension(size, pixelRatio) {
@@ -1133,14 +1162,19 @@ export function createPostProcessingPipeline({
     const fullHeight = targetPixelDimension(currentHeight, currentPixelRatio);
     const bloomTargets = bloomDownChain.length + bloomUpChain.length;
     const hasDepthTarget = Boolean(sceneDepthColorTarget);
-    const colorBytesPerPixel = resolvedTargetType === THREE.UnsignedByteType
-      ? 4
-      : resolvedTargetType === THREE.FloatType
-        ? 16
-        : 8;
-    const colorSamplesMultiplier = Math.max(1, resolvedSamples);
+    const effectiveSamples = resolveEffectivePostSamples(renderer, target.samples);
+    const colorBytesPerPixel = bytesPerPixelForTargetType(resolvedTargetType);
+    // Multisampled color render targets allocate an N-sample MSAA color
+    // attachment plus a single-sample resolve texture (N + 1 color planes).
+    const colorSamplesMultiplier = effectiveSamples > 0 ? effectiveSamples + 1 : 1;
     const depthBytes = hasDepthTarget ? fullWidth * fullHeight * 16 : 0;
-    const bloomBytes = bloomTargets > 0 ? fullWidth * fullHeight * 8 * bloomTargets : 0;
+    let bloomBytes = 0;
+    for (const rt of bloomDownChain) {
+      bloomBytes += rt.width * rt.height * bytesPerPixelForTargetType(rt.texture?.type ?? THREE.HalfFloatType);
+    }
+    for (const rt of bloomUpChain) {
+      bloomBytes += rt.width * rt.height * bytesPerPixelForTargetType(rt.texture?.type ?? THREE.HalfFloatType);
+    }
     return {
       bloomTargets,
       depthTargetAllocated: hasDepthTarget,
@@ -1148,10 +1182,11 @@ export function createPostProcessingPipeline({
       enabled,
       fullResolutionTargets: 1 + (hasDepthTarget ? 1 : 0),
       height: fullHeight,
-      // Approximation for authoring diagnostics: color target (with MSAA samples),
-      // optional RGBA32F depth target, plus allocated bloom-chain targets.
+      // Approximation for authoring diagnostics: color target (with MSAA +
+      // resolve planes), optional RGBA32F depth target, plus actual allocated
+      // mip-chain bloom target dimensions.
       renderTargetBytesApprox: fullWidth * fullHeight * colorBytesPerPixel * colorSamplesMultiplier + depthBytes + bloomBytes,
-      samples: resolvedSamples,
+      samples: effectiveSamples,
       scenePasses: enabled ? 1 + (needsScenePostDepth(settings) ? 1 : 0) : 1,
       width: fullWidth,
     };

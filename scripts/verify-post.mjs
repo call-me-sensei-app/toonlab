@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
+import { WebGPURenderer } from 'three/webgpu';
 
 import {
   DEFAULT_POST_PROCESSING_PARAMETERS,
@@ -194,6 +195,75 @@ assert.equal(uuids.size, 5, 'all five composite sampler slots must have unique i
 assert.equal(cu.tDepth.value.type, THREE.FloatType, 'fallback tDepth must be FloatType');
 assert.equal(cu.tDepth.value.minFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
 assert.equal(cu.tDepth.value.magFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
+//    b2) Linear-filtered fallback textures (Finding 4) so live-enabling pyramid
+//        bloom emits textureSampleLevel identical to starting with bloom active.
+for (const slot of ['tBloom', 'tDiffuse', 'tCharacterMask', 'tLut']) {
+  assert.equal(cu[slot].value.minFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
+  assert.equal(cu[slot].value.magFilter, THREE.LinearFilter, `fallback ${slot} must use LinearFilter`);
+  assert.equal(cu[slot].value.generateMipmaps, false, `fallback ${slot} must disable mipmaps`);
+}
+{
+  const prevGPUShaderStage = globalThis.GPUShaderStage;
+  globalThis.GPUShaderStage = globalThis.GPUShaderStage ?? { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+  try {
+    const stubCanvas = { width: 128, height: 128, style: {}, addEventListener() {}, removeEventListener() {} };
+    const wgslRenderer = new WebGPURenderer({ antialias: false, canvas: stubCanvas });
+    wgslRenderer.backend.device = {
+      features: new Set(),
+      limits: {
+        maxUniformBufferBindingSize: 65536,
+        maxStorageBufferBindingSize: 134217728,
+        maxSampledTexturesPerShaderStage: 16,
+        maxSamplersPerShaderStage: 16,
+      },
+      createBindGroupLayout: (desc) => ({ entries: desc.entries }),
+    };
+    wgslRenderer.backend.hasFeature = () => false;
+    wgslRenderer.hasFeature = () => false;
+    wgslRenderer.hasCompatibility = () => false;
+
+    const compileComposite = (material) => {
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+      const builder = wgslRenderer.backend.createNodeBuilder(mesh, wgslRenderer);
+      builder.scene = new THREE.Scene();
+      builder.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      builder.material = material;
+      builder.build();
+      const sampled = [];
+      for (const bg of builder.getBindings()) {
+        const entries = wgslRenderer.backend.bindingUtils._createLayoutEntries(bg);
+        for (let i = 0; i < bg.bindings.length; i += 1) {
+          if (bg.bindings[i].isSampledTexture) {
+            sampled.push({
+              binding: bg.bindings[i],
+              sampleType: entries[i].texture?.sampleType ?? 'float',
+            });
+          }
+        }
+      }
+      return { fragmentShader: builder.fragmentShader, sampled };
+    };
+
+    const warmupCompile = compileComposite(webgpuNonAaPipeline.compositeMaterial);
+    const warmupBloom = warmupCompile.sampled.find((s) => s.binding.texture.name === 'PostProcessing.Fallback.bloom');
+    assert.ok(warmupBloom, 'warmup composite must bind tBloom slot');
+    assert.ok(
+      warmupCompile.fragmentShader.includes(`textureSampleLevel( ${warmupBloom.binding.name}, ${warmupBloom.binding.name}_sampler`),
+      'live-enabled pyramid bloom must emit linear textureSampleLevel (not nearest textureLoad)',
+    );
+    assert.equal(
+      warmupCompile.fragmentShader.includes(`textureLoad( ${warmupBloom.binding.name},`),
+      false,
+      'tBloom must not emit nearest-neighbor textureLoad at warmup',
+    );
+    const warmupDepth = warmupCompile.sampled.find((s) => s.binding.texture.name === 'PostProcessing.FallbackDepth');
+    assert.equal(warmupDepth?.sampleType, 'unfilterable-float',
+      'depth fallback must retain unfilterable-float layout without float32-filterable');
+  } finally {
+    if (prevGPUShaderStage === undefined) delete globalThis.GPUShaderStage;
+    else globalThis.GPUShaderStage = prevGPUShaderStage;
+  }
+}
 webgpuNonAaPipeline.dispose();
 
 //    c) FloatType color target reports 16 bytes/pixel in renderTargetBytesApprox.
@@ -211,5 +281,97 @@ const floatPipeline = createPostProcessingPipeline({
 assert.equal(floatPipeline.stats().renderTargetBytesApprox, 128 * 128 * 16,
   'FloatType color target must account for 16 bytes/pixel');
 floatPipeline.dispose();
+
+//    d) WebGPU MSAA sample reporting & color storage accounting (Finding 7):
+//       samples=2 resolves to single-sample (0, 1x color bytes); samples=4 accounts
+//       for 4x MSAA + 1x resolve = 5x color bytes.
+{
+  const stubCanvas = { width: 128, height: 128, style: {}, addEventListener() {}, removeEventListener() {} };
+  const nativeWebGPURenderer = new WebGPURenderer({ antialias: true, canvas: stubCanvas });
+  for (const [requested, expectedSamples, expectedBytes] of [
+    [0, 0, 128 * 128 * 8],
+    [2, 0, 128 * 128 * 8],
+    [4, 4, 128 * 128 * 8 * 5],
+  ]) {
+    const p = createPostProcessingPipeline({
+      camera: new THREE.PerspectiveCamera(),
+      height: 128,
+      pixelRatio: 1,
+      renderer: nativeWebGPURenderer,
+      samples: requested,
+      scene: new THREE.Scene(),
+      settings: { features: { enabled: true, vignette: true } },
+      width: 128,
+    });
+    assert.equal(p.target.samples, expectedSamples,
+      `WebGPU target.samples for requested=${requested} must match effective samples`);
+    assert.equal(p.stats().samples, expectedSamples,
+      `WebGPU stats().samples for requested=${requested} must match backend sample count`);
+    assert.equal(p.stats().renderTargetBytesApprox, expectedBytes,
+      `WebGPU color byte estimate for samples=${requested} must include MSAA + resolve planes`);
+    p.dispose();
+  }
+
+  const webgl2FallbackRenderer = new WebGPURenderer({ antialias: true, canvas: stubCanvas, forceWebGL: true });
+  const gl2Msaa2 = createPostProcessingPipeline({
+    camera: new THREE.PerspectiveCamera(),
+    height: 128,
+    pixelRatio: 1,
+    renderer: webgl2FallbackRenderer,
+    samples: 2,
+    scene: new THREE.Scene(),
+    settings: { features: { enabled: true, vignette: true } },
+    width: 128,
+  });
+  assert.equal(gl2Msaa2.stats().samples, 2, 'WebGL2 backend supports 2x MSAA');
+  assert.equal(gl2Msaa2.stats().renderTargetBytesApprox, 128 * 128 * 8 * 3,
+    'WebGL2 2x MSAA accounts for 2x MSAA renderbuffer + 1x resolve texture');
+  gl2Msaa2.dispose();
+}
+
+//    e) Bloom pyramid memory accounting sums actual mip target dimensions (Finding 8):
+//       128x128 with 5 pyramid levels allocates 9 RGBA16F targets totaling 87,168 bytes.
+{
+  const submittedBloomTargets = new Set();
+  let currentTarget = null;
+  const bloomRenderer = {
+    ...rendererProbe,
+    samples: 0,
+    getRenderTarget: () => currentTarget,
+    setRenderTarget: (rt) => {
+      currentTarget = rt;
+      if (rt?.texture?.name?.startsWith('PostProcessing.Bloom')) submittedBloomTargets.add(rt);
+    },
+    clear: () => {},
+    render: () => {},
+  };
+  const bloomPipeline = createPostProcessingPipeline({
+    camera: new THREE.PerspectiveCamera(),
+    height: 128,
+    pixelRatio: 1,
+    renderer: bloomRenderer,
+    samples: 0,
+    scene: new THREE.Scene(),
+    settings: {
+      features: { bloom: true, enabled: true },
+      parameters: { bloomLevels: 5, bloomMode: 'pyramid', bloomStrength: 0.35 },
+    },
+    width: 128,
+  });
+  const baseBytes = bloomPipeline.stats().renderTargetBytesApprox;
+  assert.equal(baseBytes, 128 * 128 * 8);
+  bloomPipeline.render(0.016);
+  let expectedBloomBytes = 0;
+  for (const rt of submittedBloomTargets) expectedBloomBytes += rt.width * rt.height * 8;
+  assert.equal(submittedBloomTargets.size, 9);
+  assert.equal(expectedBloomBytes, 87_168);
+  assert.equal(bloomPipeline.stats().bloomTargets, 9);
+  assert.equal(
+    bloomPipeline.stats().renderTargetBytesApprox - baseBytes,
+    expectedBloomBytes,
+    'bloom memory estimate must sum actual allocated mip target dimensions (87,168 bytes)',
+  );
+  bloomPipeline.dispose();
+}
 
 console.log(`post generator verifier passed (${signatures.size} unique results / 10,000 seeds)`);

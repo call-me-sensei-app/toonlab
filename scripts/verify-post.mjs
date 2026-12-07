@@ -166,4 +166,50 @@ assert.equal(explicitPipeline.target.samples, 0);
 assert.equal(explicitPipeline.target.texture.type, THREE.UnsignedByteType);
 explicitPipeline.dispose();
 
+// 3) Audit regressions:
+//    a) WebGPURenderer exposes `samples: 0` when antialias: false (no getContextAttributes).
+const webgpuNonAaPipeline = createPostProcessingPipeline({
+  camera: new THREE.PerspectiveCamera(),
+  height: 128,
+  pixelRatio: 1,
+  renderer: { ...rendererProbe, samples: 0 },
+  scene: new THREE.Scene(),
+  settings: { features: { enabled: true, vignette: true } },
+  width: 128,
+});
+assert.equal(webgpuNonAaPipeline.target.samples, 0,
+  'WebGPURenderer samples=0 must produce 0-sample post color target');
+//    b) Fallback textures for tDepth / tBloom / tLut / tCharacterMask / tDiffuse
+//       must have distinct UUIDs so Three.js TSL never aliases bindings on live retuning,
+//       and tDepth fallback must be FloatType + NearestFilter to match SceneDepthColor.
+const cu = webgpuNonAaPipeline.compositeMaterial.uniforms;
+const uuids = new Set([
+  cu.tDiffuse.value.uuid,
+  cu.tDepth.value.uuid,
+  cu.tBloom.value.uuid,
+  cu.tCharacterMask.value.uuid,
+  cu.tLut.value.uuid,
+]);
+assert.equal(uuids.size, 5, 'all five composite sampler slots must have unique initial texture UUIDs');
+assert.equal(cu.tDepth.value.type, THREE.FloatType, 'fallback tDepth must be FloatType');
+assert.equal(cu.tDepth.value.minFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
+assert.equal(cu.tDepth.value.magFilter, THREE.NearestFilter, 'fallback tDepth must use NearestFilter');
+webgpuNonAaPipeline.dispose();
+
+//    c) FloatType color target reports 16 bytes/pixel in renderTargetBytesApprox.
+const floatPipeline = createPostProcessingPipeline({
+  camera: new THREE.PerspectiveCamera(),
+  height: 128,
+  pixelRatio: 1,
+  renderer: { ...rendererProbe, samples: 0 },
+  samples: 0,
+  scene: new THREE.Scene(),
+  settings: { features: { enabled: true, vignette: true } },
+  targetType: THREE.FloatType,
+  width: 128,
+});
+assert.equal(floatPipeline.stats().renderTargetBytesApprox, 128 * 128 * 16,
+  'FloatType color target must account for 16 bytes/pixel');
+floatPipeline.dispose();
+
 console.log(`post generator verifier passed (${signatures.size} unique results / 10,000 seeds)`);

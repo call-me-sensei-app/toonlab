@@ -64,6 +64,9 @@ export function createEnvironmentSunShadowPass({
   const meshSwapCache = new WeakMap();
   const materialRestores = [];
   const visibilityRestores = [];
+  const casterSnapshots = [];
+  const receiverSnapshots = [];
+  let lastPassUsedFarCascade = false;
   // A mesh must render once with its primary material before an offscreen pass
   // substitutes a depth variant. WebGPU otherwise may retire the primary
   // render object's binding buffer while the first submit still references it
@@ -118,29 +121,55 @@ export function createEnvironmentSunShadowPass({
     return null;
   }
 
+  function snapshotMeshForCoverage(object, bucket) {
+    const target = styleTargetFor(object);
+    if (!target) return;
+    const geometry = object.geometry;
+    let hasBounds = false;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    let radius = 0;
+    if (geometry) {
+      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+      if (geometry.boundingSphere) {
+        coverageSphere.copy(geometry.boundingSphere).applyMatrix4(object.matrixWorld);
+        hasBounds = true;
+        cx = coverageSphere.center.x;
+        cy = coverageSphere.center.y;
+        cz = coverageSphere.center.z;
+        radius = coverageSphere.radius;
+      }
+    }
+    bucket.push({
+      cx,
+      cy,
+      cz,
+      domain: target.domain,
+      hasBounds,
+      id: target.targetId,
+      radius,
+    });
+  }
+
   function updateCasterCoverage() {
     const eligible = new Set();
     const near = new Set();
     const far = new Set();
     const byDomain = new Map();
     const depthSamplePoints = [];
-    scene.traverse((object) => {
-      if (!object.isMesh || !object.visible || !object.castShadow) return;
-      const target = styleTargetFor(object);
-      if (!target) return;
-      const id = target.targetId;
-      let domain = byDomain.get(target.domain);
+    for (const entry of casterSnapshots) {
+      const { id } = entry;
+      let domain = byDomain.get(entry.domain);
       if (!domain) {
         domain = { eligible: new Set(), far: new Set(), near: new Set() };
-        byDomain.set(target.domain, domain);
+        byDomain.set(entry.domain, domain);
       }
       eligible.add(id);
       domain.eligible.add(id);
-      const geometry = object.geometry;
-      if (!geometry) return;
-      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
-      if (!geometry.boundingSphere) return;
-      coverageSphere.copy(geometry.boundingSphere).applyMatrix4(object.matrixWorld);
+      if (!entry.hasBounds) continue;
+      coverageSphere.center.set(entry.cx, entry.cy, entry.cz);
+      coverageSphere.radius = entry.radius;
       if (nearCoverageFrustum.intersectsSphere(coverageSphere)) {
         near.add(id);
         domain.near.add(id);
@@ -152,7 +181,7 @@ export function createEnvironmentSunShadowPass({
           v: projectedCoverageCenter.y * 0.5 + 0.5,
         });
       }
-      if (farCoverageFrustum.intersectsSphere(coverageSphere)) {
+      if (lastPassUsedFarCascade && farCoverageFrustum.intersectsSphere(coverageSphere)) {
         far.add(id);
         domain.far.add(id);
         projectedCoverageCenter.copy(coverageSphere.center).applyMatrix4(farShadowMatrix);
@@ -163,7 +192,7 @@ export function createEnvironmentSunShadowPass({
           v: projectedCoverageCenter.y * 0.5 + 0.5,
         });
       }
-    });
+    }
     const covered = new Set([...near, ...far]);
     const sorted = (values) => Object.freeze([...values].sort());
     const domainCoverage = {};
@@ -186,6 +215,17 @@ export function createEnvironmentSunShadowPass({
       uncoveredTargetIds: sorted([...eligible].filter((id) => !covered.has(id))),
     });
     casterDepthSamplePoints = Object.freeze(depthSamplePoints.map(Object.freeze));
+  }
+
+  function decodeReadbackDepth(pixels, index, textureType) {
+    const raw = pixels[index];
+    if (textureType === THREE.HalfFloatType || pixels instanceof Uint16Array) {
+      return THREE.DataUtils.fromHalfFloat(raw);
+    }
+    if (textureType === THREE.UnsignedByteType || pixels instanceof Uint8Array || pixels instanceof Uint8ClampedArray) {
+      return raw / 255;
+    }
+    return Number(raw);
   }
 
   async function inspectDepthContent({ radius = 6 } = {}) {
@@ -216,7 +256,7 @@ export function createEnvironmentSunShadowPass({
       for (const y of yCandidates) {
         const pixels = await renderer.readRenderTargetPixelsAsync(target, x, y, width, width);
         for (let index = 0; index < pixels.length; index += 4) {
-          const depth = Number(pixels[index]);
+          const depth = decodeReadbackDepth(pixels, index, target.texture.type);
           if (Number.isFinite(depth)) minDepth = Math.min(minDepth, depth);
         }
       }
@@ -240,32 +280,27 @@ export function createEnvironmentSunShadowPass({
     const near = new Set();
     const far = new Set();
     const byDomain = new Map();
-    scene.traverse((object) => {
-      if (!object.isMesh || !object.visible || !object.receiveShadow) return;
-      const target = styleTargetFor(object);
-      if (!target) return;
-      const id = target.targetId;
-      let domain = byDomain.get(target.domain);
+    for (const entry of receiverSnapshots) {
+      const { id } = entry;
+      let domain = byDomain.get(entry.domain);
       if (!domain) {
         domain = { eligible: new Set(), far: new Set(), near: new Set() };
-        byDomain.set(target.domain, domain);
+        byDomain.set(entry.domain, domain);
       }
       eligible.add(id);
       domain.eligible.add(id);
-      const geometry = object.geometry;
-      if (!geometry) return;
-      if (!geometry.boundingSphere) geometry.computeBoundingSphere();
-      if (!geometry.boundingSphere) return;
-      coverageSphere.copy(geometry.boundingSphere).applyMatrix4(object.matrixWorld);
+      if (!entry.hasBounds) continue;
+      coverageSphere.center.set(entry.cx, entry.cy, entry.cz);
+      coverageSphere.radius = entry.radius;
       if (nearCoverageFrustum.intersectsSphere(coverageSphere)) {
         near.add(id);
         domain.near.add(id);
       }
-      if (farCoverageFrustum.intersectsSphere(coverageSphere)) {
+      if (lastPassUsedFarCascade && farCoverageFrustum.intersectsSphere(coverageSphere)) {
         far.add(id);
         domain.far.add(id);
       }
-    });
+    }
     const covered = new Set([...near, ...far]);
     const sorted = (values) => Object.freeze([...values].sort());
     const domainCoverage = {};
@@ -502,22 +537,20 @@ export function createEnvironmentSunShadowPass({
     applyShadowClipAdjust(farShadowMatrix, renderer);
 
     scene.updateMatrixWorld(true);
-    if (trackCoverage) {
-      updateCasterCoverage();
-      updateReceiverCoverage();
-      casterCoverageDirty = false;
-      receiverCoverageDirty = false;
-    } else {
-      casterCoverageDirty = true;
-      receiverCoverageDirty = true;
-    }
+    lastPassUsedFarCascade = Boolean(useFarCascade && farShadowTarget);
 
     // Swap every visible caster to a depth-color material (cutout-aware);
-    // hide non-casters and derived hulls/shells for the duration.
+    // hide non-casters and derived hulls/shells for the duration, while
+    // snapshotting eligible labeled meshes from this exact pass so lazy
+    // coverage getters never credit meshes inserted after the pass.
     materialRestores.length = 0;
     visibilityRestores.length = 0;
+    casterSnapshots.length = 0;
+    receiverSnapshots.length = 0;
     scene.traverse((obj) => {
       if (!obj.isMesh || !obj.visible) return;
+      if (obj.castShadow) snapshotMeshForCoverage(obj, casterSnapshots);
+      if (obj.receiveShadow) snapshotMeshForCoverage(obj, receiverSnapshots);
       if (!obj.castShadow || obj.userData?.isToonOutline || obj.userData?.isToonFurShell) {
         obj.visible = false;
         visibilityRestores.push(obj);
@@ -618,6 +651,15 @@ export function createEnvironmentSunShadowPass({
     sunShadowMapNode().value = shadowTarget.texture;
     environmentSunShadow.ready.value = true;
     renderCount += 1;
+    if (trackCoverage) {
+      updateCasterCoverage();
+      updateReceiverCoverage();
+      casterCoverageDirty = false;
+      receiverCoverageDirty = false;
+    } else {
+      casterCoverageDirty = true;
+      receiverCoverageDirty = true;
+    }
   }
 
   // The static-scene signature only tracks the sun pose and child count —

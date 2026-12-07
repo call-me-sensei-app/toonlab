@@ -83,22 +83,43 @@ import { NodeMaterial } from 'three/webgpu';
 
 import { environmentStateUniformNodes } from './chunks/environment-state.js';
 
-// Shared 1x1 placeholder so every optional texture uniform (tLut,
-// tCharacterMask, tBloom, and the not-yet-wired tDepth/tDiffuse at
-// construction time) always has a real bound texture. Classic tolerates a
-// `null` sampler uniform because it is only ever read inside an `if` guard
-// that is false whenever the uniform is unset; the node backends bind every
-// declared texture unconditionally regardless of runtime branching, so a
-// `null` TextureNode.value is unsafe even inside a runtime-gated `If()`
-// (docs/tsl-conventions.md gotcha 9 territory — same "always keep a valid
-// fallback bound" rule as the character material's fallback texture).
-let sharedFallbackTexture = null;
-export function fallbackPostTexture() {
-  if (!sharedFallbackTexture) {
-    sharedFallbackTexture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
-    sharedFallbackTexture.needsUpdate = true;
+// Per-slot 1x1 placeholders so every optional texture uniform always has a
+// real, uniquely-UUID'd bound texture. Three.js TSL deduplicates TextureNodes
+// sharing the same texture UUID during shader compilation, so distinct slots
+// MUST NOT share one fallback instance (otherwise enabling pyramid bloom or
+// character masks after initial compile aliases another slot's binding).
+// Depth uses a dedicated FloatType + NearestFilter 1x1 fallback so the cached
+// WebGPU bind group layout matches PostProcessing.SceneDepthColor's
+// unfilterable-float descriptor even when float32-filterable is unavailable.
+const sharedFallbackTextures = new Map();
+export function fallbackPostTexture(slot = 'default') {
+  let tex = sharedFallbackTextures.get(slot);
+  if (!tex) {
+    tex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+    tex.name = `PostProcessing.Fallback.${slot}`;
+    tex.needsUpdate = true;
+    sharedFallbackTextures.set(slot, tex);
   }
-  return sharedFallbackTexture;
+  return tex;
+}
+
+let sharedFallbackDepthTexture = null;
+export function fallbackPostDepthTexture() {
+  if (!sharedFallbackDepthTexture) {
+    sharedFallbackDepthTexture = new THREE.DataTexture(
+      new Float32Array([1, 1, 1, 1]),
+      1,
+      1,
+      THREE.RGBAFormat,
+      THREE.FloatType,
+    );
+    sharedFallbackDepthTexture.name = 'PostProcessing.FallbackDepth';
+    sharedFallbackDepthTexture.minFilter = THREE.NearestFilter;
+    sharedFallbackDepthTexture.magFilter = THREE.NearestFilter;
+    sharedFallbackDepthTexture.generateMipmaps = false;
+    sharedFallbackDepthTexture.needsUpdate = true;
+  }
+  return sharedFallbackDepthTexture;
 }
 
 function luma(color) {
@@ -145,8 +166,8 @@ export function createBloomPrefilterNodeMaterial() {
     bloomCharacterBoost: uniform(1),
     bloomCharacterSaturation: uniform(1),
     bloomThreshold: uniform(0.9),
-    tCharacterMask: texture(fallbackPostTexture()),
-    tInput: texture(fallbackPostTexture()),
+    tCharacterMask: texture(fallbackPostTexture('prefilterCharacterMask')),
+    tInput: texture(fallbackPostTexture('prefilterInput')),
     useCharacterMask: uniform(0),
   };
 
@@ -179,7 +200,7 @@ export function createBloomPrefilterNodeMaterial() {
  */
 export function createBloomDownsampleNodeMaterial() {
   const u = {
-    tInput: texture(fallbackPostTexture()),
+    tInput: texture(fallbackPostTexture('downsampleInput')),
     texelSize: uniform(new THREE.Vector2()),
   };
 
@@ -205,8 +226,8 @@ export function createBloomDownsampleNodeMaterial() {
 export function createBloomUpsampleNodeMaterial() {
   const u = {
     bloomSpread: uniform(1),
-    tAccumulate: texture(fallbackPostTexture()),
-    tInput: texture(fallbackPostTexture()),
+    tAccumulate: texture(fallbackPostTexture('upsampleAccumulate')),
+    tInput: texture(fallbackPostTexture('upsampleInput')),
     texelSize: uniform(new THREE.Vector2()),
   };
 
@@ -243,9 +264,9 @@ export function createPostCompositeNodeMaterial() {
     bloomRadius: uniform(0.28),
     bloomStrength: uniform(0.0),
     bloomThreshold: uniform(0.84),
-    tBloom: texture(fallbackPostTexture()),
+    tBloom: texture(fallbackPostTexture('bloom')),
     useBloomTexture: uniform(0.0),
-    tCharacterMask: texture(fallbackPostTexture()),
+    tCharacterMask: texture(fallbackPostTexture('characterMask')),
     useCharacterMask: uniform(0.0),
     useMotionBlur: uniform(0.0),
     motionBlurStrength: uniform(0.0),
@@ -275,7 +296,7 @@ export function createPostCompositeNodeMaterial() {
     atmosphereCameraPosition: uniform(new THREE.Vector3()),
     atmosphereAspect: uniform(16 / 9),
     exposure: uniform(1.0),
-    tLut: texture(fallbackPostTexture()),
+    tLut: texture(fallbackPostTexture('lut')),
     lutSize: uniform(0.0),
     lutStrength: uniform(0.0),
     outlineColor: uniform(new THREE.Color(0x10131a)),
@@ -289,8 +310,8 @@ export function createPostCompositeNodeMaterial() {
     // the auto-gated prepass in postProcessing.js — NOT a classic
     // THREE.DepthTexture. Same [0,1] window-depth convention, so
     // perspectiveDepthToViewZ below is unchanged from the classic formula.
-    tDepth: texture(fallbackPostTexture()),
-    tDiffuse: texture(fallbackPostTexture()),
+    tDepth: texture(fallbackPostDepthTexture()),
+    tDiffuse: texture(fallbackPostTexture('diffuse')),
     topLight: uniform(0.0),
     useColorGrade: uniform(0.0),
     useDepthCue: uniform(0.0),

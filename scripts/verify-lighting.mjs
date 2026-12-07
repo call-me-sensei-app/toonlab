@@ -7,6 +7,7 @@ import * as THREE from 'three';
 
 import * as root from '../src/index.js';
 import * as lighting from '../src/lighting/index.js';
+import { createEnvironmentSunShadowPass } from '../src/environment/environmentSunShadowPass.js';
 import {
   shadowClipAdjustGL,
   shadowClipAdjustWebGPU,
@@ -16,6 +17,12 @@ import { createLabLight, normalizeRecipe } from '../labs/lighting-lab/lightingAp
 let checks = 0;
 function check(label, callback) {
   callback();
+  checks += 1;
+  console.log(`ok   ${label}`);
+}
+
+async function checkAsync(label, callback) {
+  await callback();
   checks += 1;
   console.log(`ok   ${label}`);
 }
@@ -686,6 +693,95 @@ check('Wave 0 mobile lighting and shadow pass fast paths preserve behavior', () 
 
   assert.match(environmentShadowPassSource, /farCascade\s*=\s*true/);
   assert.match(environmentShadowPassSource, /trackCoverage\s*=\s*false/);
+});
+
+await checkAsync('shadow pass farCascade:false, lazy snapshot isolation, and HalfFloat readback decoding', async () => {
+  const scene = new THREE.Scene();
+  const sun = new THREE.DirectionalLight(0xffffff, 1);
+  sun.position.set(10, 20, 10);
+  sun.castShadow = true;
+  sun.shadow.camera.left = -10;
+  sun.shadow.camera.right = 10;
+  sun.shadow.camera.top = 10;
+  sun.shadow.camera.bottom = -10;
+  sun.shadow.camera.near = 1;
+  sun.shadow.camera.far = 60;
+  scene.add(sun);
+
+  const nearMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  nearMesh.position.set(0, 0, 0);
+  nearMesh.castShadow = true;
+  nearMesh.receiveShadow = true;
+  nearMesh.userData.toonlab = { targetId: 'nearProp', domain: 'props' };
+  scene.add(nearMesh);
+
+  const farMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  farMesh.position.set(22, 0, 0);
+  farMesh.castShadow = true;
+  farMesh.receiveShadow = true;
+  farMesh.userData.toonlab = { targetId: 'farProp', domain: 'props' };
+  scene.add(farMesh);
+
+  const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 200);
+  camera.position.set(0, 5, 10);
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld(true);
+
+  const halfFloat05 = THREE.DataUtils.toHalfFloat(0.5);
+  const stubRenderer = {
+    isWebGPURenderer: true,
+    coordinateSystem: THREE.WebGPUCoordinateSystem,
+    shadowMap: { enabled: false },
+    getRenderTarget: () => null,
+    setRenderTarget: () => {},
+    getClearColor: (target) => target.setHex(0x000000),
+    getClearAlpha: () => 1,
+    setClearColor: () => {},
+    clear: () => {},
+    render: () => {},
+    readRenderTargetPixelsAsync: async (_target, _x, _y, w, h) => {
+      const buf = new Uint16Array(w * h * 4);
+      for (let i = 0; i < buf.length; i += 4) buf[i] = halfFloat05;
+      return buf;
+    },
+  };
+
+  const pass = createEnvironmentSunShadowPass({
+    farCascade: false,
+    renderer: stubRenderer,
+    scene,
+    targetType: THREE.HalfFloatType,
+    trackCoverage: false,
+  });
+  // First pass warms up newly added casters; second pass renders the shadow map.
+  pass.update({ camera, dynamic: true });
+  pass.update({ camera, dynamic: true });
+
+  // Insert a mesh AFTER the pass; lazy coverage must NOT credit it.
+  const insertedMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial());
+  insertedMesh.position.set(0, 0, 0);
+  insertedMesh.castShadow = true;
+  insertedMesh.receiveShadow = true;
+  insertedMesh.userData.toonlab = { targetId: 'insertedAfterPass', domain: 'props' };
+  scene.add(insertedMesh);
+
+  assert.equal(pass.health.farReady, false);
+  assert.ok(pass.casterCoverage.uncoveredTargetIds.includes('farProp'),
+    'farCascade:false must leave far-only caster uncovered');
+  assert.ok(pass.receiverCoverage.uncoveredTargetIds.includes('farProp'),
+    'farCascade:false must leave far-only receiver uncovered');
+  assert.equal(pass.casterCoverage.eligibleTargetIds.includes('insertedAfterPass'), false,
+    'lazy caster coverage must not include meshes added after the pass');
+  assert.equal(pass.receiverCoverage.eligibleTargetIds.includes('insertedAfterPass'), false,
+    'lazy receiver coverage must not include meshes added after the pass');
+
+  const depthReport = await pass.inspectDepthContent({ radius: 1 });
+  assert.equal(depthReport.ready, true);
+  assert.ok(depthReport.sampleCount >= 1);
+  assert.ok(Math.abs(depthReport.samples[0].minDepth - 0.5) < 0.002,
+    `HalfFloat readback 0x3800 must decode to ~0.5, got ${depthReport.samples[0].minDepth}`);
+  assert.equal(depthReport.samples[0].written, true);
+  pass.dispose();
 });
 
 console.log(`\nverify-lighting: ${checks} checks passed`);

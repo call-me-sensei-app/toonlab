@@ -6,6 +6,7 @@ import {
   createBloomPrefilterNodeMaterial,
   createBloomUpsampleNodeMaterial,
   createPostCompositeNodeMaterial,
+  fallbackPostDepthTexture,
   fallbackPostTexture,
 } from '../shaders-tsl/post-composite.js';
 import {
@@ -837,6 +838,11 @@ function resolvePostSamples(renderer, samplesOption) {
     const parsed = Math.trunc(Number(samplesOption));
     if (Number.isFinite(parsed)) return Math.max(0, Math.min(4, parsed));
   }
+  // WebGPURenderer (including forceWebGL: true) exposes `samples` (0 when
+  // antialias: false, 4 when antialias: true) instead of getContextAttributes.
+  if (typeof renderer?.samples === 'number' && Number.isFinite(renderer.samples)) {
+    return Math.max(0, Math.min(4, Math.trunc(renderer.samples)));
+  }
   const rendererAntialias = renderer?.getContextAttributes?.()?.antialias
     ?? renderer?._parameters?.antialias;
   return rendererAntialias === false ? 0 : 4;
@@ -935,7 +941,7 @@ function applyCompositeSettings(material, settings, camera, depthTexture, width,
   // runtime-gated If() — fall back to the shared 1x1 placeholder instead.
   // Harmless on classic: lutSize stays 0 below, so tLut is still never
   // observably sampled.
-  uniforms.tLut.value = lutMap || fallbackPostTexture();
+  uniforms.tLut.value = lutMap || fallbackPostTexture('lut');
   uniforms.lutSize.value = lutMap ? (parameters.lutSize || lutMap.image?.height || 0) : 0;
   uniforms.lutStrength.value = lutMap ? parameters.lutStrength : 0.0;
   uniforms.outlineColor.value.copy(parameters.outlineColor);
@@ -946,7 +952,7 @@ function applyCompositeSettings(material, settings, camera, depthTexture, width,
   uniforms.saturation.value = parameters.saturation;
   uniforms.strength.value = parameters.strength;
   uniforms.tDepth.value = depthTexture;
-  uniforms.tDiffuse.value = material.userData.sourceTexture || fallbackPostTexture();
+  uniforms.tDiffuse.value = material.userData.sourceTexture || fallbackPostTexture('diffuse');
   uniforms.topLight.value = parameters.topLight;
   uniforms.useColorGrade.value = features.colorGrade ? 1.0 : 0.0;
   uniforms.useAtmosphere.value = features.atmosphere ? 1.0 : 0.0;
@@ -1016,7 +1022,7 @@ export function createPostProcessingPipeline({
   }
 
   function compositeDepthTexture() {
-    if (!enabled || !needsScenePostDepth(settings)) return fallbackPostTexture();
+    if (!enabled || !needsScenePostDepth(settings)) return fallbackPostDepthTexture();
     return ensureSceneDepthColorTarget().texture;
   }
 
@@ -1127,7 +1133,11 @@ export function createPostProcessingPipeline({
     const fullHeight = targetPixelDimension(currentHeight, currentPixelRatio);
     const bloomTargets = bloomDownChain.length + bloomUpChain.length;
     const hasDepthTarget = Boolean(sceneDepthColorTarget);
-    const colorBytesPerPixel = resolvedTargetType === THREE.UnsignedByteType ? 4 : 8;
+    const colorBytesPerPixel = resolvedTargetType === THREE.UnsignedByteType
+      ? 4
+      : resolvedTargetType === THREE.FloatType
+        ? 16
+        : 8;
     const colorSamplesMultiplier = Math.max(1, resolvedSamples);
     const depthBytes = hasDepthTarget ? fullWidth * fullHeight * 16 : 0;
     const bloomBytes = bloomTargets > 0 ? fullWidth * fullHeight * 8 * bloomTargets : 0;
@@ -1229,6 +1239,7 @@ export function createPostProcessingPipeline({
         uniforms.tBloom.value = renderBloomPyramid();
         uniforms.useBloomTexture.value = 1;
       } else {
+        uniforms.tBloom.value = fallbackPostTexture('bloom');
         uniforms.useBloomTexture.value = 0;
       }
 
@@ -1269,7 +1280,7 @@ export function createPostProcessingPipeline({
       // See applyCompositeSettings' tLut comment: the node backends need a
       // real bound texture at all times, never `null`; harmless on classic
       // since tCharacterMask is only read behind the useCharacterMask guard.
-      compositeMaterial.uniforms.tCharacterMask.value = texture ?? fallbackPostTexture();
+      compositeMaterial.uniforms.tCharacterMask.value = texture ?? fallbackPostTexture('characterMask');
       compositeMaterial.uniforms.useCharacterMask.value = texture ? 1.0 : 0.0;
     },
     setSettings(nextSettingsInput = {}) {
